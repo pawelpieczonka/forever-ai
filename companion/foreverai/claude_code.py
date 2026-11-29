@@ -42,7 +42,13 @@ MCP_TOOLS = ["mcp__foreverai__search_knowledge_base", "mcp__foreverai__propose_a
              "mcp__foreverai__gear_upgrades", "mcp__foreverai__map_notes", "mcp__foreverai__pet_abilities",
              "mcp__foreverai__way_to", "mcp__foreverai__propose_auctions", "mcp__foreverai__my_auctions",
              "mcp__foreverai__propose_auction_cancel"]
-TIMEOUT_S = 300
+# A turn goes on as long as Claude Code works on it: it fails only after this long without a word from it (no text,
+# thinking, tool call or tool result). In play the model was silent for up to two minutes between tool calls (Opus,
+# very high effort), and 0.10.1 cut answers that were still calling tools off after 300 s in all.
+IDLE_S = 300.0
+MAX_TURN_S = 1200.0  # ... and one that never ends stops after this long (it takes about 265 of the add-on's 400
+                     # inboxes: Transport.lua, pace)
+THINKING = "Thinking…"  # the phase the player sees while the model thinks
 
 
 def _version_key(name: str) -> tuple:
@@ -247,7 +253,8 @@ def ask_once(exe: str, workdir: Path, system: str, prompt: str, model: str = DEF
 def _parse_stream(get_event, on_tool) -> Iterator[tuple[str, object]]:
     """Shared parser of Claude Code stream-json events for one turn.
     Yields ("text", full_text) / ("phase", str) / ("final", text) / ("error", str); stops at the end of the turn.
-    Also ("tool_error", tool name) when a call of one of the app's own tools came back to the model as an error."""
+    Also ("tool_error", tool name) when a call of one of the app's own tools came back to the model as an error, and
+    ("ended", why) / ("timeout", why) when the session ended or stopped answering in the middle of the turn."""
     text = ""
     ours: dict[str, str] = {}  # tool_use id -> name, for the app's tools
     while True:
@@ -256,7 +263,7 @@ def _parse_stream(get_event, on_tool) -> Iterator[tuple[str, object]]:
             yield "ended", "Claude Code ended without an answer."
             return
         if ev.get("type") == "_timeout":
-            yield "error", "Claude Code did not answer in time."
+            yield "timeout", str(ev.get("text") or "Claude Code did not answer in time.")
             return
         kind = ev.get("type")
         if kind == "stream_event":
@@ -272,6 +279,10 @@ def _parse_stream(get_event, on_tool) -> Iterator[tuple[str, object]]:
                     phase = on_tool(block.get("name", ""))
                     if phase:
                         yield "phase", phase
+                elif block.get("type") in ("thinking", "redacted_thinking"):
+                    # the model thinks again (after a tool result, or after text it wrote): the add-on goes back to
+                    # its slower pace, and the player sees it is not writing
+                    yield "phase", THINKING
             elif et == "content_block_delta":
                 d = e.get("delta") or {}
                 if d.get("type") == "text_delta" and d.get("text"):
@@ -320,6 +331,12 @@ def tool_phase(name: str) -> str | None:
     if "web" in name.lower():
         return "Searching the web…"
     return None
+
+
+def _minutes(seconds: float) -> str:
+    """A wait in the player's words: "5 minutes", "1 minute", "45 seconds"."""
+    n, unit = (round(seconds / 60), "minute") if seconds >= 60 else (round(seconds), "second")
+    return f"{n} {unit}{'s' if n != 1 else ''}"
 
 
 # how long a turn waits for the end (`result`) of the session's previous answer, which comes after its text
@@ -412,8 +429,10 @@ class ClaudeSession:
                 return True
         return False
 
-    def turn(self, prompt: str, images: list[dict] | None = None,
-             timeout: float = TIMEOUT_S) -> Iterator[tuple[str, object]]:
+    def turn(self, prompt: str, images: list[dict] | None = None, idle: float = IDLE_S,
+             limit: float = MAX_TURN_S) -> Iterator[tuple[str, object]]:
+        """One question and its answer. It waits as long as Claude Code is at work: every event (a piece of text or
+        thinking, a tool call, a tool's result) gives it ``idle`` seconds more, up to ``limit`` for the whole turn."""
         import queue
         if not self._settle():
             # (the service asks the question again on a new session: this one is in no known state)
@@ -431,13 +450,20 @@ class ClaudeSession:
         self.turns += 1
         self.sent_chars += len(prompt)
         self.last_used = time.time()
-        deadline = time.time() + timeout
+        end = time.monotonic() + limit
+
+        too_long = {"type": "_timeout", "text": f"Claude Code did not finish the answer in {_minutes(limit)}."}
 
         def get_event():
+            left = end - time.monotonic()
+            if left <= 0:  # (also while events keep coming)
+                return too_long
             try:
-                ev = self.queue.get(timeout=max(0.1, deadline - time.time()))
-            except queue.Empty:
-                return {"type": "_timeout"}  # (told apart from a session that ended)
+                ev = self.queue.get(timeout=min(idle, left))
+            except queue.Empty:  # (told apart from a session that ended)
+                if left < idle:
+                    return too_long
+                return {"type": "_timeout", "text": f"Claude Code stopped answering (nothing from it for {_minutes(idle)})."}
             if ev is None:
                 self.queue.put(None)
             return ev

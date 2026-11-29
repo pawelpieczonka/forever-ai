@@ -70,14 +70,30 @@ local FIRST_DELAY, STEP, SLOW_STEP, SLOW_AFTER, GIVE_UP = 1.5, 2.0, 4.0, 60, 300
 -- How soon the next look is, by how long the question has waited. Every look uses up one inbox of this UI session, so
 -- the looks are close together while most answers arrive and further apart for the long ones, where a second more is
 -- a small part of the wait. Measured on 696 answers (half of them there within 13 s): a look every 3 s showed an
--- answer 1.4 s after it was ready, this pace 0.9 s after, for 10 looks an answer in place of 6.5.
+-- answer 1.4 s after it was ready, this pace 0.9 s after, for 10 looks an answer in place of 6.5. A hard question can
+-- keep a model thinking and calling tools for many minutes: after two of them a look every 5 s makes ten minutes take
+-- about 145 inboxes of the 400, where a look every 3 s took 205. (While text comes in, or the app waits for the game,
+-- the app asks for a look every second: retryAfter.)
 local function pace(waited)
-  if waited < 12 then return 1.5 elseif waited < 30 then return 2.0 end
-  return 3.0
+  if waited < 12 then return 1.5 elseif waited < 30 then return 2.0 elseif waited < 120 then return 3.0 end
+  return 5.0
 end
+-- While the app works on an answer it writes its state again every `beat` seconds (a model can think for minutes
+-- without a word): a state that stops changing for this many of them means that the app is gone.
+local STALE_BEATS, STALE_MIN = 4, 90
 local heard = false -- the app has replied to the request that is waited for
 local pollFrame = CreateFrame("Frame")
 local polling, nextReadAt, startedAt, staleReads = false, 0, 0, 0
+local lastSeq, changedAt = nil, 0 -- the state of the answer last read, and when it was new
+
+-- the wait for the answer is over without one: the message in the chat, and Send to ask again (0.10.1 left it at "..."
+-- until the window was opened again)
+local function giveUp(text)
+  polling = false
+  ns.pending = nil
+  ns.UI.FailAnswer(text)
+  ns.UI.UpdateBusy()
+end
 
 local function readInbox(n)
   T.received = nil
@@ -101,21 +117,27 @@ pollFrame:SetScript("OnUpdate", function()
   local now = GetTime()
   if now < nextReadAt then return end
   if T.nextInbox > T.poolSize then
-    polling = false
-    ns.pending = nil
-    ns.UI.FailAnswer("Type /reload and ask again.")
+    giveUp("Type /reload and ask again.")
     return
   end
   local data = readInbox(T.nextInbox)
   local pend = ns.pending
   if data and pend and data.msgId == pend.msgId then
     staleReads, heard = 0, true
+    if data.seq ~= lastSeq then lastSeq, changedAt = data.seq, now end
     ns.Stage(data.final and "showing the final answer" or "showing the answer")
     local t0 = debugprofilestop()
     local ok, err = pcall(ns.OnMessage, data)
     ns.Step(data.final and "showFinalAnswer" or "showAnswer", debugprofilestop() - t0)
     ns.Stage("waiting for the answer")
     if not ok then ns.lastError = "OnMessage: " .. tostring(err) end
+    local beat = tonumber(data.beat)
+    if polling and ns.pending == pend and not data.final and beat
+        and now - changedAt > math.max(STALE_MIN, STALE_BEATS * beat) then
+      -- every inbox ahead holds the last state the app wrote before it went: waiting on would use them all up
+      giveUp("The ForeverAI app stopped answering. Start it and ask again.")
+      return
+    end
     -- the app asks for a sooner look when the end is near (text is coming in) or it waits for the game
     nextReadAt = now + math.max(1.0, math.min(tonumber(data.retryAfter) or STEP, pace(now - startedAt)))
   else
@@ -127,9 +149,7 @@ pollFrame:SetScript("OnUpdate", function()
     -- a request of the add-on's own (the update of a route) does not hold the window for minutes when the app is
     -- not there: without any reply it gives up after its own, shorter time
     if waited > GIVE_UP or (not heard and pend and pend.giveUp and waited > pend.giveUp) then
-      polling = false
-      ns.pending = nil
-      ns.UI.FailAnswer("No response. Start the ForeverAI app and ask again.")
+      giveUp("No response. Start the ForeverAI app and ask again.")
       return
     end
     nextReadAt = now + (waited > SLOW_AFTER and SLOW_STEP or STEP)
@@ -140,6 +160,7 @@ end)
 function T.StartPolling(first) -- first: seconds to the first look, for an answer the app gives at once
   startedAt = GetTime()
   staleReads, heard = 0, false
+  lastSeq, changedAt = nil, startedAt
   nextReadAt = startedAt + (first or FIRST_DELAY)
   polling = true
 end
