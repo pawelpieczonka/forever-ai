@@ -1336,7 +1336,8 @@ end
 M.What = whatToDo
 
 -- for the window: the stops in order, { title, what (to do there, or nil), zone, x, y, meters (nil in another
--- zone), current (the arrow leads here), locked }
+-- zone), current (the arrow leads here), locked, report (the quests to pick up there the player can say its NPC does
+-- not give, see M.Reportable; nil when none) }
 function M.List()
   local out, saved = {}, list()
   local mapID, px, py = playerSpot()
@@ -1350,10 +1351,12 @@ function M.List()
       waits = (waits and (waits .. ", ") or "") .. what
     end
     if not waits and mk.npc and not mk.done then waits = "dealing with " .. tostring(mk.npc) end
+    local report = M.Reportable and not mk.back and M.Reportable(mk) or {}
     out[i] = { title = bare(mk.title), what = whatToDo(mk), zone = mk.zone, x = mk.x, y = mk.y,
       meters = metersTo(mk, mapID, px, py),
       -- a stop the player went back to has its tasks done already: it is done when it is reached
-      current = i == cur, locked = mk.locked == true, waits = not mk.back and waits or nil, done = mk.done == true }
+      current = i == cur, locked = mk.locked == true, waits = not mk.back and waits or nil, done = mk.done == true,
+      report = #report > 0 and report or nil }
   end
   return out
 end
@@ -1557,17 +1560,21 @@ end
 -- podnieść questa"). Seen in the NPC's own window, it is noted for the character: the pick-up counts as done (the stop
 -- is not waited at for ever), the route is updated without it, and the planner and the AI leave it out. It is tried
 -- again once the character has gained a level, or as soon as an NPC offers it after all.
+-- An NPC who offers nothing at all opens no window ("nie ma wykrzyknika, prawy klik nic nie otwiera"): then the player
+-- says it (the ! of the stop in the list of stops, or to the AI). Such a note is the player's own (by = "player"): it
+-- does not go at a level gained, only when an NPC offers the quest after all or the player takes it back.
 local function refusedList()
   if not ns.char then return {} end
   ns.char.notOffered = ns.char.notOffered or {}
   local level = UnitLevel("player") or 0
   for key, r in pairs(ns.char.notOffered) do
-    if (r.level or 0) < level then ns.char.notOffered[key] = nil end -- a level gained: worth a try again
+    -- a level gained: worth a try again (the player's own word stands)
+    if r.by ~= "player" and (r.level or 0) < level then ns.char.notOffered[key] = nil end
   end
   return ns.char.notOffered
 end
 
--- the note of a quest its NPC did not offer, { id, title, npc, level }, or nil (by number when both have one: the
+-- the note of a quest its NPC did not offer, { id, title, npc, level, by }, or nil (by number when both have one: the
 -- parts of a chain share a title)
 function M.Refused(id, title)
   local low = type(title) == "string" and title:lower() or nil
@@ -1588,7 +1595,7 @@ end
 function M.RefusedSection()
   local out = {}
   for _, r in pairs(refusedList()) do
-    out[#out + 1] = { id = r.id, title = r.title, npc = r.npc, level = r.level }
+    out[#out + 1] = { id = r.id, title = r.title, npc = r.npc, level = r.level, by = r.by }
   end
   table.sort(out, function(a, b) return tostring(a.title) < tostring(b.title) end)
   return #out > 0 and out or nil
@@ -1959,6 +1966,22 @@ local function askRefused()
     { auto = true, news = "Updating the route", fast = true })
 end
 
+-- Quests of the route were just noted as not given (said: "Harlo Barnaby does not offer [A]"; what: the quests in
+-- brackets, for the line of the stop ticked off, who: that stop's name in lower case): their stops are done with, and
+-- the route is updated without them.
+local function refusedNow(who, what, said)
+  if ns.Log then ns.Log("route", said .. " (noted: the route goes on without it)") end
+  M.refusing = { [who] = what } -- (what the line of the stop ticked off says)
+  pcall(M.Check) -- its pick-up is done with: the stop is ticked off when nothing else waits there
+  M.refusing = nil
+  changed()
+  if wanted() then
+    refusedSaid = refusedSaid and (refusedSaid .. "; " .. said) or said
+    refusedFor = M.updateMsgId
+    askRefused()
+  end
+end
+
 function M.CheckOffers(kind)
   if not ns.char then return end
   local npc = UnitName("npc")
@@ -1991,21 +2014,105 @@ function M.CheckOffers(kind)
     end
   end
   if #new == 0 then return end
-  local said = npc .. " does not offer " .. table.concat(new, ", ")
-  if ns.Log then ns.Log("route", said .. " (noted: the route goes on without it)") end
-  M.refusing = { [who] = table.concat(new, ", ") } -- (what the line of the stop ticked off says)
-  pcall(M.Check) -- its pick-up is done with: the stop is ticked off when nothing else waits there
-  M.refusing = nil
-  changed()
-  if wanted() then
-    refusedSaid = refusedSaid and (refusedSaid .. "; " .. said) or said
-    refusedFor = M.updateMsgId
-    askRefused()
-  end
+  refusedNow(who, table.concat(new, ", "), npc .. " does not offer " .. table.concat(new, ", "))
 end
 
 ns.On("GOSSIP_SHOW", function() M.CheckOffers("gossip") end)
 ns.On("QUEST_GREETING", function() M.CheckOffers("greeting") end)
+
+-- who gives a quest of stop mk: the NPC beside the one the stop is named after (t.at), else that one
+local function giverOf(mk, t)
+  if type(t.at) == "string" and t.at ~= "" then return t.at end
+  return type(mk.npc) == "string" and mk.npc or (bare(mk.title):gsub("%s*%b()%s*$", ""))
+end
+
+-- The quests of stop mk to pick up that the player can say its NPC does not give (the ! of the stop in the list of
+-- stops): not taken, not through with, not noted already, and none that opens on the way (the quest before it, a
+-- turn-in at this very stop, the game data's own check): its NPC does not offer those yet anyway.
+-- { { quest, id, npc } ... }
+function M.Reportable(mk)
+  local out = {}
+  if type(mk) ~= "table" or mk.done or not ns.char then return out end
+  local log = questLog()
+  local byTitle = {}
+  for _, id in ipairs(log.order) do byTitle[log.quests[id].title] = true end
+  for _, t in ipairs(mk.tasks or {}) do
+    local has = t.id and (log.quests[t.id] or (C_QuestLog.IsQuestFlaggedCompleted
+      and C_QuestLog.IsQuestFlaggedCompleted(t.id))) or (not t.id and byTitle[t.quest])
+    if t.kind == "pick_up" and type(t.quest) == "string" and not has and not refused(t)
+        and not waitsToOpen(mk, t, log, byTitle) then
+      out[#out + 1] = { quest = t.quest, id = t.id, npc = giverOf(mk, t) }
+    end
+  end
+  return out
+end
+
+-- "Harlo Barnaby does not give [A], [B]" for these quests (M.Reportable's), by NPC
+local function notGiven(quests)
+  local order, by = {}, {}
+  for _, q in ipairs(quests) do
+    if not by[q.npc] then by[q.npc], order[#order + 1] = {}, q.npc end
+    by[q.npc][#by[q.npc] + 1] = "[" .. q.quest .. "]"
+  end
+  local out = {}
+  for _, npc in ipairs(order) do out[#out + 1] = npc .. " does not give " .. table.concat(by[npc], ", ") end
+  return table.concat(out, "; ")
+end
+M.NotGiven = notGiven
+
+-- The player says the NPC of stop i does not give its quests (the ! in the list of stops): an NPC with nothing to
+-- offer opens no window, so the add-on cannot see it. The quests are noted as the player's own word (see
+-- refusedList), and the route goes on without them, as when his window lacks them.
+function M.ReportRefused(i)
+  local mk = list()[i]
+  local quests = M.Reportable(mk)
+  if #quests == 0 then return false end
+  local notes, level, what = refusedList(), UnitLevel("player"), {}
+  for _, q in ipairs(quests) do
+    notes[tostring(q.id or q.quest:lower())] = { id = q.id, title = q.quest, npc = q.npc, level = level, at = time(),
+      by = "player" }
+    what[#what + 1] = "[" .. q.quest .. "]"
+  end
+  refusedNow((bare(mk.title):gsub("%s*%b()%s*$", "")):lower(), table.concat(what, ", "),
+    "the player says " .. notGiven(quests))
+  return true
+end
+
+-- What the player told the AI (its quest_not_offered tool, the answer's notOffered): { id, title, npc } noted as the
+-- player's own word, or with clear = true taken back (he gives it after all, or the player wants it tried again).
+-- The stops of a quest noted are done with here: the AI planned the route without it already, or the next update does.
+function M.NoteRefused(told)
+  if type(told) ~= "table" or not ns.char then return end
+  local notes, level, why, any = refusedList(), UnitLevel("player"), {}, false
+  for _, n in ipairs(told) do
+    if type(n) ~= "table" then n = {} end
+    local id = tonumber(n.id)
+    local title = type(n.title) == "string" and n.title ~= "" and n.title or nil
+    if n.clear and (id or title) then
+      for key, r in pairs(notes) do
+        if (id and r.id == id) or (title and type(r.title) == "string" and r.title:lower() == title:lower()) then
+          notes[key] = nil
+          any = true
+          if ns.Log then ns.Log("route", "the AI takes back the note of [" .. tostring(r.title) .. "]: tried again") end
+        end
+      end
+    elseif title then
+      local npc = type(n.npc) == "string" and n.npc ~= "" and n.npc or nil
+      notes[tostring(id or title:lower())] = { id = id, title = title, npc = npc, level = level, at = time(), by = "player" }
+      local who = (npc or "?"):lower()
+      why[who] = (why[who] and (why[who] .. ", ") or "") .. "[" .. title .. "]"
+      any = true
+      if ns.Log then ns.Log("route", "the player told the AI: " .. tostring(npc or "its NPC") .. " does not give [" .. title .. "]") end
+    end
+  end
+  if not any then return end
+  if next(why) then
+    M.refusing = why -- (what the line of a stop ticked off says)
+    pcall(M.Check) -- the stops of the quests noted are done with
+    M.refusing = nil
+  end
+  changed()
+end
 
 -- The update got its answer: the change in the quest log is dealt with.
 function M.UpdateAnswered()

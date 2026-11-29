@@ -503,6 +503,9 @@ function UI.UpdateAnswer(data)
     end
     -- the stop the AI sends the player to now (edit_route go_to): the arrow leads there
     if type(data.goTo) == "table" and ns.Map then ns.Map.GoTo(data.goTo) end
+    -- what the player told the AI of a quest its NPC does not give (quest_not_offered): noted as the player's own word
+    -- once the route of this answer is on the map (a stop of the quest still on it is done with)
+    if type(data.notOffered) == "table" and ns.Map and ns.Map.NoteRefused then ns.Map.NoteRefused(data.notOffered) end
     if marked or type(data.route) == "table" then ns.char.routeRejected = nil end -- the player asked for this one
     -- The route was just looked at again by the AI: the stops that are done leave the list now. Unless nothing is
     -- left to do: then the route the player finished stays in the window (all done), not an empty space where the
@@ -1919,9 +1922,42 @@ local longEndAt -- the first click on the x of the long route's chip (a second o
 local LONG_END_S = 4
 local routeRows = {}
 local ROUTE_ROW = 20
+-- the first click on the ! of a stop (a second one notes that its NPC does not give its quests): { title, at }
+local refuseAsk
+local REFUSE_S = 4
+local updateRoute
+
+-- the tooltip of a button the mouse is over says what a click on it does now
+local function retip(b)
+  if b:IsShown() and b:IsMouseOver() and b:GetScript("OnEnter") then b:GetScript("OnEnter")(b) end
+end
+
+-- The ! of a stop where quests are to be picked up: its NPC does not give them (no ! over him, and nothing opens when
+-- the player talks to him, so the add-on cannot see it). Two clicks: the note stays until he offers them after all.
+local function refuseClick(r)
+  local now = GetTime()
+  if refuseAsk and refuseAsk.title == r.title and now - refuseAsk.at < REFUSE_S then
+    refuseAsk = nil
+    GameTooltip:Hide()
+    ns.Map.ReportRefused(r.index)
+  else
+    local ask = { title = r.title, at = now }
+    refuseAsk = ask
+    C_Timer.After(REFUSE_S, function()
+      if refuseAsk == ask then
+        refuseAsk = nil
+        updateRoute()
+        retip(r.refuse)
+      end
+    end)
+  end
+  updateRoute()
+  retip(r.refuse)
+end
 
 -- A row is a button: a click makes its stop the one to go to (the arrow leads there). The stop the arrow leads to is
--- lit up, with a bar at its left edge. The padlock keeps a stop on the route; x takes it off.
+-- lit up, with a bar at its left edge. The padlock keeps a stop on the route; x takes it off; ! (at a stop where
+-- quests are to be picked up) says that its NPC does not give them.
 local function RouteRow(parent)
   local r = CreateFrame("Button", nil, parent)
   r:SetHeight(ROUTE_ROW)
@@ -1963,6 +1999,9 @@ local function RouteRow(parent)
   r.lock.icon:SetSize(13, 13)
   r.lock.icon:SetPoint("CENTER")
   r.lock.icon:SetTexture(LOCK_ICON)
+  r.refuse = Btn(r, "!", 20, 18, function() refuseClick(r) end, "ghost")
+  r.refuse:SetPoint("RIGHT", r.lock, "LEFT", -2, 0)
+  r.refuse:Hide()
   r.text = label(r, "", F.small)
   r.text:SetPoint("LEFT", 10, 0)
   r.text:SetPoint("RIGHT", r.lock, "LEFT", -6, 0)
@@ -1973,7 +2012,7 @@ local function RouteRow(parent)
   return r
 end
 
-local function updateRoute()
+function updateRoute()
   if not routeList then return end
   local stops = routeOpen and ns.Map and ns.Map.List() or {}
   if #stops == 0 then routeOpen = false end -- the route is gone: the list closes with it
@@ -1987,7 +2026,19 @@ local function updateRoute()
     local where = s.meters and (s.meters .. " m") or string.format("%s %.1f, %.1f", tostring(s.zone or ""), s.x, s.y)
     -- the stop the arrow leads to stands out
     r.current, r.locked, r.waits, r.done, r.what = s.current, s.locked, s.waits, s.done, s.what
-    if s.done then -- done: greyed out, still on the list until the route is updated
+    r.title = s.title
+    -- its ! (quests to pick up there): the first click asks for a second one, which notes them
+    local report = s.report and not s.done and ns.Map.NotGiven and ns.Map.NotGiven(s.report) or nil
+    local asking = report and refuseAsk and refuseAsk.title == s.title
+    r.refuse:SetShown(report ~= nil)
+    r.refuse:SetActive(asking and true or false)
+    r.refuse.tip = report and (asking and ("Click ! again to note it: " .. report .. ". The route goes on without it.")
+      or (report .. "? No ! over him, and nothing opens when you talk to him: click ! twice to note it. The route goes "
+        .. "on without it, and your routes leave it out until he offers it after all."))
+    r.text:SetPoint("RIGHT", report and r.refuse or r.lock, "LEFT", -6, 0)
+    if asking then
+      r.text:SetText(string.format("|cffff9a9aClick ! again: %s|r", esc(report)))
+    elseif s.done then -- done: greyed out, still on the list until the route is updated
       r.text:SetText(string.format("|cff6a7380%d. %s · done|r", i, esc(s.title)))
     else
       -- what to do there, in brackets: the list is read without the answer that planned it

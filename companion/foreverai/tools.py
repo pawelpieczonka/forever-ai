@@ -154,7 +154,9 @@ TOOLS.append({
                        "take stops off, put them in another order, clear it, or stop watching for a creature (the "
                        "tracked section). Name a stop by its title or by its number in the marks section. Put "
                        "everything into one call. The player sees the change on the map and in the add-on's window at "
-                       "once. To add a stop, call mark_on_map with add=true; for a whole new route, plan_route.",
+                       "once. To add a stop, call mark_on_map with add=true; for a whole new route, plan_route. A stop "
+                       "whose NPC does not give its quest is quest_not_offered's: it takes the quest's stops off and "
+                       "keeps it off the routes after this one.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -372,6 +374,33 @@ TOOLS.append({
                 "quest": {"type": "string", "description": "The quest's title, in English as the game names it"},
                 "id": {"type": "integer", "description": "The quest's number when the data gives it (the parts of a "
                                                          "chain share a title)"},
+            },
+            "required": ["quest"],
+        },
+    },
+})
+
+
+TOOLS.append({
+    "type": "function",
+    "function": {
+        "name": "quest_not_offered",
+        "description": "Note what the player says of a quest they cannot get from its NPC: he does not give it (no ! "
+                       "over him, nothing in his window, a right-click opens nothing). It is kept for the character as "
+                       "the player's own word, in the notOffered section: plan_route, long_route, zone_quests and every "
+                       "update of the route leave the quest out from now on, also after a level up; its stops on the "
+                       "map are done with, and the long route drops it with the quests that only follow it. Call it "
+                       "whenever the player says an NPC does not give a quest (not save_memory, and not only edit_route "
+                       "remove: that takes the stop off one route, and the next plan brings it back). With clear=true "
+                       "the note is taken back: the player says he gives it after all, or wants it tried again.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "quest": {"type": "string", "description": "The quest's title, in English as the game names it"},
+                "id": {"type": "integer", "description": "The quest's number when the data gives it (the parts of a "
+                                                         "chain share a title)"},
+                "npc": {"type": "string", "description": "Who does not give it; by default its giver in the game data"},
+                "clear": {"type": "boolean", "description": "true: take the note back"},
             },
             "required": ["quest"],
         },
@@ -776,7 +805,14 @@ def format_quest_requirements(title: str, res: dict | None) -> str:
         if q.get("questie") and not state:
             out.append(f"- Questie's own check: {q['questie']}.")
         refused = q.get("notOffered")
-        if isinstance(refused, dict):
+        if isinstance(refused, dict) and refused.get("by") == "player":
+            at = f" (noted at level {refused['level']})" if refused.get("level") else ""
+            out.append(f"- The player says {refused.get('npc') or 'its NPC'} does not give it{at}"
+                       + (", although the game data says the character can take it: this server does not give it to "
+                          "this character (WoW Forever differs here, or it needs something the data does not know). "
+                          "Routes leave it out until he offers it after all or the player takes it back "
+                          "(quest_not_offered clear)" if not reasons and not open_before and not state else "") + ".")
+        elif isinstance(refused, dict):
             at = f" at level {refused['level']}" if refused.get("level") else ""
             out.append(f"- {refused.get('npc') or 'Its NPC'} did not offer it when the player talked to him{at}"
                        + (", although the game data says the character can take it: this server does not give it to "
