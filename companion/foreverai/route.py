@@ -773,7 +773,8 @@ def refusals(snapshot: dict) -> list[dict]:
 
 def refusal(snapshot: dict, q: dict | None = None, title: str | None = None, qid=None) -> str | None:
     """"Harlo Barnaby did not offer it when the player talked to him (at level 25)" for a quest its NPC refused, by
-    number when both have one (the parts of a chain share a title), else by title; None for any other quest."""
+    number when both have one (the parts of a chain share a title), else by title; None for any other quest. The
+    player's own word (by "player": the ! of the stop in the add-on's list, or quest_not_offered) says so."""
     if q is not None:
         title, qid = str(q.get("title") or ""), q.get("id")
     low = str(title or "").strip("[] ").lower()
@@ -783,6 +784,9 @@ def refusal(snapshot: dict, q: dict | None = None, title: str | None = None, qid
         else:
             hit = bool(low) and str(r["title"]).lower() == low
         if hit:
+            if r.get("by") == "player":
+                at = f" (noted at level {r['level']})" if isinstance(r.get("level"), int) else ""
+                return f"the player says {r.get('npc') or 'its NPC'} does not give it{at}"
             at = f" (at level {r['level']})" if isinstance(r.get("level"), int) else ""
             return f"{r.get('npc') or 'its NPC'} did not offer it when the player talked to him{at}"
     return None

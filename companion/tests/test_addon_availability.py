@@ -270,3 +270,108 @@ def test_a_quest_that_is_not_open_yet_is_no_refusal(sim):
     go(sim, 70, 70)
     talk(sim, "Harlo Barnaby")
     assert py(sim, "return ForeverAI.Map.Refused(472)") is None
+
+
+# ------------------------------------------------------------------------ the player's own word
+def refuse_buttons(sim) -> int:
+    return len([b for b in sim.clickables() if b == "!"])
+
+
+def test_the_player_says_the_npc_of_a_stop_does_not_give_its_quest(sim, tmp_path):
+    """The player's own case, 26.11: no ! over Harlo Barnaby, and a right-click opens nothing, so the add-on never sees
+    his window and noted nothing; the AI took him off the map, and the next part of the long route put him back. The !
+    of his stop in the list of stops says it: a first click asks for a second, the second notes [Fall of Dun Modr] as the
+    player's own word, his stop and the turn-in of the quest are done with, and the route is updated without it. The
+    note stays at a level up (the add-on's own is tried again then) and goes when he offers the quest after all."""
+    go(sim, 30, 30)
+    route(sim, ", ".join((HARLO, LONGBRAID, STOUTFIST)), auto=True)
+    asked(sim)
+    sim.click("list")
+    sim.run(1)
+    # the stops with a quest to pick up have one, Longbraid's turn-in has none
+    assert refuse_buttons(sim) == 2
+    sim.screenshot(tmp_path / "stops.png")
+    sim.hover("!")
+    assert any(t.startswith("Harlo Barnaby does not give [Fall of Dun Modr]? No ! over him, and nothing opens when you "
+                            "talk to him: click ! twice to note it.") for t in sim.texts()), sim.texts()
+    sim.click("!")  # (Harlo's, the first row)
+    sim.run(0.5)
+    assert "Click ! again: Harlo Barnaby does not give [Fall of Dun Modr]" in sim.texts()
+    assert any(t.startswith("Click ! again to note it: Harlo Barnaby does not give [Fall of Dun Modr]")
+               for t in sim.texts()), sim.texts()  # (the tooltip says what the next click does)
+    assert py(sim, "return ForeverAI.Map.Refused(472)") is None and asked(sim) == []  # one click notes nothing
+    sim.run(5)  # no second click: the row is as it was
+    assert not any(t.startswith("Click ! again") for t in sim.texts()) and done(sim) == ""
+    sim.click("!")
+    sim.click("!")
+    sim.run(1)
+    note = py(sim, "return ForeverAI.Map.Refused(472)")
+    assert (note["npc"], note["level"], note["title"], note["by"]) == ("Harlo Barnaby", 24, "Fall of Dun Modr", "player")
+    assert done(sim) == "1,2" and sim.errors == []
+    assert any(t.startswith("Done: Harlo Barnaby (does not give [Fall of Dun Modr]), Longbraid the Grim. Next: 3. Captain "
+                            "Stoutfist") for t in sim.texts()), sim.texts()
+    assert refuse_buttons(sim) == 1  # (his stop is done: only Stoutfist's is left)
+    assert asked(sim) == ["auto: [Quest log changed] the player says Harlo Barnaby does not give [Fall of Dun Modr]. "
+                          "Update the route on the map."]
+    assert py(sim, "return ForeverAI.Collect.sections.notOffered()") == [
+        {"id": 472, "title": "Fall of Dun Modr", "npc": "Harlo Barnaby", "level": 24, "by": "player"}]
+    assert py(sim, "return ForeverAI.Collect.QuestRequirements(472)")["notOffered"]["by"] == "player"
+    # kept over a /reload, and a level gained does not take the player's word back
+    sim.reload()
+    sim.lua(QUESTIE)
+    sim.run(3)
+    sim._wow.player.level = 25
+    assert py(sim, "return ForeverAI.Map.Refused(472)")["by"] == "player"
+    assert py(sim, "return #ForeverAI.Collect.sections.notOffered()") == 1
+    # he offers it after all (his window has it): no longer noted
+    go(sim, 40, 40)
+    talk(sim, "Harlo Barnaby")
+    assert py(sim, "return ForeverAI.Map.Refused(472)") is None and sim.errors == []
+
+
+def test_the_player_cannot_report_a_quest_that_opens_on_the_way_or_is_taken(sim):
+    """Only a quest the NPC should give now: not the next part of a chain at the turn-in of the one before (it opens
+    there), not one above the character's level, not one in the quest log."""
+    go(sim, 40, 40)
+    sim.lua('table.insert(TEST_log, { id = 631, title = "The Thandol Span", objectives = {}, complete = true }) '
+            'table.insert(TEST_log, { id = 98221, title = "From the Ashes", objectives = {} })')
+    sim._wow.fire(b"QUEST_LOG_UPDATE")
+    sim.run(3)
+    route(sim, '{ title = "1. Rhag Garmason", x = 40, y = 40, tasks = { { kind = "turn_in", quest = "The Thandol Span", id = 631 }, '
+               '{ kind = "pick_up", quest = "The Thandol Span", id = 632, after = 631 } } }, '
+               '{ title = "2. Captain Stoutfist", x = 41, y = 40, tasks = { { kind = "pick_up", quest = "Nek\'rosh\'s Gambit", id = 465 }, '
+               '{ kind = "pick_up", quest = "From the Ashes", id = 98221 } } }, ' + HARLO.replace("1. Harlo", "3. Harlo"))
+    reports = py(sim, "local out = {} for i, s in ipairs(ForeverAI.Map.List()) do out[i] = s.report and #s.report or 0 end "
+                      "return out")
+    assert reports == [0, 0, 1]
+    assert py(sim, "return ForeverAI.Map.ReportRefused(1)") is False and py(sim, "return ForeverAI.Map.ReportRefused(2)") is False
+    assert py(sim, "return ForeverAI.Collect.sections.notOffered()") is None and done(sim) == ""
+    assert py(sim, "return ForeverAI.Map.ReportRefused(3)") is True and done(sim) == "3" and sim.errors == []
+
+
+def test_what_the_player_told_the_ai_is_noted_from_its_answer(sim):
+    """"Harlo nie daje tego questa, zapamiętaj to": the AI's quest_not_offered comes with its answer. Noted as the
+    player's own word, the stops of the quest are done with; the AI answered, so no update is asked. Taken back the
+    same way."""
+    go(sim, 30, 30)
+    route(sim, ", ".join((HARLO, LONGBRAID, STOUTFIST)), auto=True)
+    asked(sim)
+    sim.lua('ForeverAI.UI.UpdateAnswer({ final = true, msgId = 5, text = "Noted: Harlo does not give it.", notOffered = { '
+            '{ id = 472, title = "Fall of Dun Modr", npc = "Harlo Barnaby", level = 24, by = "player" } } })')
+    sim.run(1)
+    note = py(sim, "return ForeverAI.Map.Refused(472)")
+    assert (note["npc"], note["by"]) == ("Harlo Barnaby", "player")
+    assert done(sim) == "1,2" and asked(sim) == [] and sim.errors == []
+    assert any(t.startswith("Done: Harlo Barnaby (does not give [Fall of Dun Modr]), Longbraid the Grim.") for t in sim.texts())
+    sim._wow.player.level = 26
+    assert py(sim, "return ForeverAI.Map.Refused(472)") is not None
+    # "he gives it now": taken back
+    sim.lua('ForeverAI.UI.UpdateAnswer({ final = true, msgId = 6, text = "Taken back.", notOffered = { '
+            '{ id = 472, title = "Fall of Dun Modr", clear = true } } })')
+    sim.run(1)
+    assert py(sim, "return ForeverAI.Map.Refused(472)") is None
+    assert py(sim, "return ForeverAI.Collect.sections.notOffered()") is None and sim.errors == []
+    # an answer with nothing to note, or rubbish in it, changes nothing
+    sim.lua('ForeverAI.UI.UpdateAnswer({ final = true, msgId = 7, text = "Hm.", notOffered = { 5, { npc = "X" }, "y" } })')
+    sim.run(1)
+    assert py(sim, "return ForeverAI.Collect.sections.notOffered()") is None and sim.errors == []

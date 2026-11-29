@@ -1,6 +1,7 @@
 """The long route (longroute.py and the long_route tool): a route to a level, kept by the app part after part."""
 
 import json
+import re
 
 import pytest
 
@@ -455,3 +456,71 @@ def test_the_tool_schema_has_properties_for_every_object():
     walk(spec["parameters"], "long_route")
     assert bad == []
     assert spec["parameters"]["properties"]["op"]["enum"] == ["new", "add", "change", "remove", "go", "show", "end"]
+
+
+# ------------------------------------------------------------------------ quests an NPC does not give
+def test_a_quest_its_npc_does_not_give_leaves_the_parts_with_the_quests_that_follow_it():
+    """What only that quest led to goes with it: the next part of its chain, a quest that needs it done, and a dungeon
+    part's quest from the part that turns it in. A part already done, and a quest the quest log has, stay as they are."""
+    dun_modr = dict(DUN_MODR[1], nextId=330)
+    after = {"id": 330, "title": "The Dark Iron Spy", "level": 28, "xp": 2300, "giver": "Longbraid the Grim",
+             "where": "Wetlands 49.9, 18.5", "after": "Fall of Dun Modr"}
+    needs = dict(DUN_MODR[2], needs=["[Fall of Dun Modr] (Longbraid the Grim)"])
+    route = {"id": "r1", "goal": 28, "title": "Level 25 to 28", "current": 1, "mapped": 1, "parts": [
+        {"title": "Menethil Harbor", "zone": "Wetlands", "quests": [dict(DUN_MODR[1])], "done": True},
+        {"title": "Dun Modr", "zone": "Wetlands", "quests": [dict(DUN_MODR[0]), dun_modr, needs]},
+        {"title": "Dun Modr again", "zone": "Wetlands", "quests": [after, dict(DUN_MODR[1]), dict(MENETHIL[0])]}]}
+    snap = _snapshot(notOffered=[{"id": 312, "title": "Fall of Dun Modr", "npc": "Longbraid the Grim", "level": 25,
+                                  "by": "player"}])
+    before = longroute.estimate(route, snap)
+    gone = longroute.drop_refused(route, snap)
+    said = "the player says Longbraid the Grim does not give it (noted at level 25)"
+    assert gone == [f"[Fall of Dun Modr] (part 2, Dun Modr): {said}",
+                    "[Crushing the Crown] (part 2, Dun Modr): it follows [Fall of Dun Modr], which is left out",
+                    "[The Dark Iron Spy] (part 3, Dun Modr again): it follows [Fall of Dun Modr], which is left out",
+                    f"[Fall of Dun Modr] (part 3, Dun Modr again): {said}"]
+    assert [[q["title"] for q in p["quests"]] for p in route["parts"]] == [
+        ["Fall of Dun Modr"], ["The Dark Iron War"], ["Claws from the Deep"]]
+    assert route["refused"] == [{"title": "Fall of Dun Modr", "id": 312, "why": said},
+                                {"title": "Crushing the Crown", "id": 313, "why": "it follows [Fall of Dun Modr], which is left out"},
+                                {"title": "The Dark Iron Spy", "id": 330, "why": "it follows [Fall of Dun Modr], which is left out"}]
+    # the levels it leads to are counted without them, and the model is told why they are gone
+    est = longroute.estimate(route, snap)
+    assert [p.get("left") for p in est["parts"]] == [None, 1, 1] and est["end"] < before["end"]
+    assert "Left out because their NPC does not give them (do not put them back, nor on a route by hand): " \
+           f"[Fall of Dun Modr]: {said}; [Crushing the Crown]: it follows" in longroute.render(route, snap)
+    # nothing more to drop, nothing noted, or the quest in the log after all (its NPC gave it): nothing changes
+    assert longroute.drop_refused(route, snap) == []
+    assert longroute.drop_refused(route, _snapshot()) == []
+    again = {"current": 0, "parts": [{"title": "Dun Modr", "zone": "Wetlands", "quests": [dict(DUN_MODR[1], inLog=True)]},
+                                     {"title": "B", "zone": "Wetlands", "quests": [dict(DUN_MODR[1])]}]}
+    assert longroute.drop_refused(again, dict(snap, quests=[{"id": 312, "title": "Fall of Dun Modr"}])) == []
+    assert "refused" not in again and len(again["parts"][1]["quests"]) == 1
+
+
+def test_the_next_part_does_not_bring_back_a_quest_its_npc_does_not_give_not_even_after_a_level_up(env):
+    """The player's own case, 26.11, 14:33: part 4 of the long route was done, and the next part put Harlo Barnaby
+    back on the map ("Route updated: + ... Harlo Barnaby ..."), though they had said he does not give the quest. Here
+    the add-on noted it (his window lacked it): the quest leaves the long route, the next part goes on the map
+    without it, and when that note goes at a level up (the add-on tries the quest again then) no update puts it back."""
+    svc, addons, tmp, *_ = _built(env)
+    note = {"id": 312, "title": "Fall of Dun Modr", "npc": "Longbraid the Grim", "level": 25}
+    d = _ask(svc, addons, 5, UPDATE, dict(_done_snapshot(301, 302), notOffered=[note]),
+             auto=True, news="Next part of the long route", fast=True)
+    assert d["text"] == "Long route: part 2 of 2, Dun Modr."
+    assert {t.get("quest") for m in d["marks"] for t in m.get("tasks") or []} == {"The Dark Iron War"}
+    assert d["longRoute"]["parts"][1]["quests"] == 1  # (the window's part list counts it no more)
+    kept = svc.long_routes.get(svc._char)
+    assert [q["title"] for q in kept["parts"][1]["quests"]] == ["The Dark Iron War"]
+    assert kept["refused"] == [{"title": "Fall of Dun Modr", "id": 312, "why": "Longbraid the Grim did not offer it "
+                                                                            "when the player talked to him (at level 25)"}]
+    assert "Fall of Dun Modr" not in json.dumps(json.loads((tmp / "data" / "long_routes.json").read_text())
+                                                 [svc._char]["parts"])
+    # level 26: the add-on's note of his window is gone; the route is updated, and the quest stays off it
+    marks = [f"{n}. {re.sub(r'^[0-9]+[.)] *', '', m['title'])} — Wetlands {m['x']}, {m['y']} (300 m)"
+             for n, m in enumerate(d["marks"], 1)]
+    d = _ask(svc, addons, 7, "[Quest log changed] the player went up a level. Update the route on the map.",
+             _snapshot(player=dict(PLAYER, level=26), routeDone=[301, 302], marks=marks),
+             auto=True, news="Updating the route", fast=True)
+    assert "Fall of Dun Modr" not in json.dumps(d.get("marks") or []), d
+    assert [q["title"] for q in svc.long_routes.get(svc._char)["parts"][1]["quests"]] == ["The Dark Iron War"]

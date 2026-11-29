@@ -102,6 +102,74 @@ def test_an_npc_who_does_not_give_his_quest(start, auto):
     assert not any("Hilary" in t or "Shawn" in t for u in j.updates for t in u["new"]), (j.updates, j.story())
 
 
+LAKESHIRE_LONG = [("zone_quests", {"zone": "Redridge Mountains", "up_to_level": 21}),
+                  ("long_route", {"op": "new", "goal_level": 21, "title": "Level 18 to 21"}),
+                  ("long_route", {"op": "add", "parts": [{"title": "Lakeshire", "zone": "Redridge Mountains",
+                                                          "quests": ["Hilary's Necklace", "The Lost Tools",
+                                                                     "Encroaching Gnolls"]}]})]
+
+
+@pytest.mark.parametrize("auto", [True, False], ids=["updates on", "updates off"])
+def test_the_player_says_an_npc_does_not_give_his_quest(start, auto):
+    """The player's own case in the Wetlands, 26.11 (here in Lakeshire): no ! over Shawn and nothing opens when the
+    player talks to him, so the add-on never sees that he does not give [Hilary's Necklace], and routes and the parts
+    of a long route kept putting him back. The player says it with the ! of his stop in the list of stops: the stops of
+    the quest are done with, the route is updated without it, a long route made after it leaves it out, and after a
+    level up the walk to the end of the route never brings it back."""
+    world, _ = lakeshire()
+    j = start(world, ("Redridge Mountains", 21.8, 44.8))
+    j.take(132)
+    j.pump(3)
+    j.refuse(3741)  # (and his window never opens: nothing the add-on could see)
+    route = j.plan({"then": [{"zone": "Westfall"}]})
+    assert any("Shawn" in t for t in route), (route, j.plan_text)
+    if not auto:
+        j.sim.lua("ForeverAI.Map.SetAuto(false)")
+    j.report("Shawn")
+    j.pump()
+    note = j.sim.to_py(j.sim.lua("return ForeverAI.Map.Refused(3741)"))
+    assert note and (note["npc"], note["by"]) == ("Shawn", "player"), j.story()
+    assert not any(t["id"] == 3741 for s in j.stops() if not s["done"] for t in s["tasks"]), j.story()
+    asked = [u["asked"] for u in j.updates]
+    assert any("the player says Shawn does not give [Hilary's Necklace]" in str(a) for a in asked) == auto, (asked, j.story())
+    # a long route made now leaves it out, with the reason
+    titles = j.long(LAKESHIRE_LONG)
+    assert "[Hilary's Necklace] is left out of part \"Lakeshire\": the player says Shawn does not give it (noted at " \
+           "level 18)" in j.long_texts[-1], j.long_texts[-1]
+    assert not any("Shawn" in t or "Hilary" in t for t in titles) and any("Foreman Oslow" in t for t in titles), titles
+    # a level up: the player's word stands, and nothing on the way to the end of the route brings it back
+    j.sim._wow.player.level = 19
+    j.sim.run(2)
+    assert j.sim.to_py(j.sim.lua("return ForeverAI.Map.Refused(3741)")), j.story()
+    j.follow()
+    assert j.problems == [], j.story()
+    assert 3741 not in j.done and {125, 244} <= j.done, j.story()
+    assert not any("Hilary" in t or "Shawn" in t for u in j.updates for t in u["new"]), (j.updates, j.story())
+    assert j.sim.to_py(j.sim.lua("return ForeverAI.Map.Refused(3741)"))["by"] == "player"
+
+
+def test_the_player_tells_the_ai_that_an_npc_does_not_give_his_quest(start):
+    """"Shawn nie daje tego questa, zapamiętaj to": the AI's quest_not_offered. The add-on notes it from the answer as
+    the player's own word, the quest's stops are done with, and the rest of the route is walked without it coming back,
+    after a level up too."""
+    world, _ = lakeshire()
+    j = start(world, ("Redridge Mountains", 21.8, 44.8))
+    j.take(132)
+    j.pump(3)
+    j.refuse(3741)
+    assert any("Shawn" in t for t in j.plan({"then": [{"zone": "Westfall"}]}))
+    j.ai_answer([("quest_not_offered", {"quest": "Hilary's Necklace"})], "Shawn nie daje tego questa, zapamiętaj to")
+    assert j.tool_texts[0].startswith("Noted for this character as the player's own word: Shawn does not give "
+                                      "[Hilary's Necklace]."), j.tool_texts
+    note = j.sim.to_py(j.sim.lua("return ForeverAI.Map.Refused(3741)"))
+    assert note and (note["npc"], note["by"]) == ("Shawn", "player"), j.story()
+    assert not any(t["id"] == 3741 for s in j.stops() if not s["done"] for t in s["tasks"]), j.story()
+    j.sim._wow.player.level = 19
+    j.follow()
+    assert j.problems == [] and 3741 not in j.done and {129, 132} <= j.done, j.story()
+    assert not any("Hilary" in t or "Shawn" in t for u in j.updates for t in u["new"]), (j.updates, j.story())
+
+
 def test_a_quest_of_my_own_on_the_way(start):
     """The player takes a quest the route did not have (Redridge Goulash: boars south, condors east). The update puts
     its stops on the route and leaves the rest of the route as it is; nothing else of the town comes with it."""

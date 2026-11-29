@@ -656,6 +656,7 @@ class TurnContext:
         self.route_edit: dict | None = None  # edit_route: what the game changes in the route that is on the map
         self.untrack: list[str] = []  # edit_route: creatures the game stops watching for
         self.go_to: dict | None = None  # edit_route: the stop the player heads to now {"title", "x", "y"}
+        self.not_offered: list[dict] = []  # quest_not_offered: what the player said of quests their NPC does not give
         self.edit_notes: dict[str, list[str]] = {}  # what edit_route did, for did()
         self.route_state: dict = {"remove": set(), "first": []}  # edit_route so far in this answer: they add up
         self.phase_cb: Callable[[str], None] = lambda p: None
@@ -1322,6 +1323,7 @@ class Service:
         ctx = TurnContext(msg, writer, snapshot, cancel, sources)
         ctx.pre_urls = {x["url"] for x in sources}  # guessed from names in the game, not chosen by the model
         self._long_reconcile(ctx)
+        self._long_refused(ctx)
         planned = self.plan_again(ctx) if update else None
         if planned and msg.get("fast") and (ctx.long_news or not self._same_route(ctx)):
             # at once: the route planned again the way the model planned it; the model checks it after (the add-on
@@ -1567,6 +1569,7 @@ class Service:
                      **({"shareRoute": True} if ctx.share_route and ctx.marks else {}),
                      **({"marksMore": True} if getattr(ctx, "route_more", False) and ctx.route_marked else {}),
                      **ctx.long_route_payload(),
+                     **({"notOffered": ctx.not_offered} if ctx.not_offered else {}),
                      "cost": None if no_cost else self.last_cost, "model": model,
                      **({"costNote": "Gemini API"} if is_gemini else {"costNote": "no cost"} if no_cost else {}),
                      "links": self.links(text, ctx), "auction": ctx.auction_card(text), **ctx.auction_list(),
@@ -2129,6 +2132,81 @@ class Service:
                 self.long_routes.drop(self._char)
                 ctx.notes.append("the player ended the long route " + str(route.get("title")))
             ctx.long_ended = str(seen.get("id"))  # (the add-on forgets it once the app says so)
+
+    def _long_refused(self, ctx: TurnContext) -> list[str]:
+        """The quests the add-on notes as not given by their NPC (notOffered: his window lacked them, or the player says
+        so) leave the long route with the quests that only follow them, so that no part planned later brings them back
+        (longroute.drop_refused). Returns what went."""
+        route = self.long_routes.get(self._char)
+        if not route or not route.get("parts") or not ctx.snapshot.get("notOffered"):
+            return []
+        gone = longroute.drop_refused(route, ctx.snapshot)
+        if gone:
+            self.long_routes.put(self._char, route)
+            self._show_long(ctx, route)
+            ctx.notes.append("left out of the long route (their NPC does not give them): " + "; ".join(gone))
+        return gone
+
+    def _quest_not_offered(self, ctx: TurnContext, args: dict) -> tuple[str, bool]:
+        """The quest_not_offered tool: what the player says of a quest its NPC does not give, kept for the character as
+        their own word (the add-on notes it with this answer: notOffered, by "player"), or taken back (clear). The rest
+        of this answer plans without it at once, and the long route drops it."""
+        from .route import refusals
+        title = str(args.get("quest") or "").strip().strip("[]").strip()[:80]
+        try:
+            qid = int(args["id"]) if args.get("id") is not None else None
+        except (TypeError, ValueError):
+            qid = None
+        if not title:
+            return "Give the quest's title (in English, as the game names it).", True
+        want, snap = longroute.norm(title), ctx.snapshot or {}
+        long = self.long_routes.get(self._char) or {}
+        # the quest as the game data of this character has it: around the player, in the zones read, on the long route
+        seen = [q for pool in (snap.get("nearbyQuests") or [], list(self._long_offered(ctx).values()),
+                               [q for part in long.get("parts") or [] for q in part.get("quests") or []])
+                for q in pool if isinstance(q, dict) and longroute.norm(q.get("title")) == want]
+        if qid is None:
+            ids = list(dict.fromkeys(q["id"] for q in seen if isinstance(q.get("id"), int))) or self._quest_ids(ctx, title)
+            qid = ids[0] if len(ids) == 1 else None  # (the parts of a chain share a title: by title, all of them)
+        quest = next((q for q in seen if qid is None or q.get("id") == qid), None)
+        title = str((quest or {}).get("title") or title)
+
+        def same(r: dict) -> bool:  # (as refusal() tells them apart)
+            if isinstance(qid, int) and isinstance(r.get("id"), int):
+                return r["id"] == qid
+            return longroute.norm(r.get("title")) == want
+        notes = refusals(snap)
+        ref = {"title": title, **({"id": qid} if isinstance(qid, int) else {})}
+        if args.get("clear") is True:
+            ctx.not_offered = [n for n in ctx.not_offered if not same(n)] + [dict(ref, clear=True)]
+            ctx.snapshot = dict(snap, notOffered=[r for r in notes if not same(r)])
+            ctx.notes.append(f"took back the note that [{title}] is not given")
+            return (f"The note is taken back: [{title}] can come on routes again (plan_route new_quests, or a part of the "
+                    "long route); the add-on looks at its NPC's window again."
+                    + ("" if any(same(r) for r in notes) else " (It was not noted for this character.)")), False
+        if any(isinstance(q, dict) and same(q) for q in snap.get("quests") or []):
+            return (f"Nothing noted: [{title}] is in the quest log, so its NPC gave it. When the player cannot go on "
+                    "with it, quest_requirements says what is known."), True
+        npc = str(args.get("npc") or "").strip()[:60] or \
+            re.sub(r"\s*\(.*$", "", str((quest or {}).get("giver") or "")).strip()[:60] or None
+        level = (snap.get("player") or {}).get("level")
+        note = dict(ref, **({"npc": npc} if npc else {}), **({"level": int(level)} if isinstance(level, (int, float)) else {}),
+                    by="player")
+        ctx.not_offered = [n for n in ctx.not_offered if not same(n)] + [note]
+        ctx.snapshot = dict(snap, notOffered=[r for r in notes if not same(r)] + [note])
+        gone = self._long_refused(ctx)
+        who = npc or "its NPC"
+        ctx.notes.append(f"noted that {who} does not give [{title}] (the player says so)")
+        text = (f"Noted for this character as the player's own word: {who} does not give [{title}]. plan_route, "
+                "long_route, zone_quests and every update of the route leave it out from now on, also after a level "
+                "up, until he offers it after all (the add-on sees his window) or the player takes it back "
+                "(quest_not_offered clear). Tell the player in a sentence that it is noted.")
+        if npc and any(not s["done"] and s["title"].lower().startswith(npc.lower()) for s in _map_stops(snap)):
+            text += (f" The stop of {npc} on the map, and the ones only this quest needed, are done with when this "
+                     "answer reaches the game: do not mark them again.")
+        if gone:
+            text += " Left out of the long route: " + "; ".join(gone) + "."
+        return text, False
 
     @staticmethod
     def _still_wanted(plan: dict, snapshot: dict) -> list[dict]:
@@ -2955,6 +3033,8 @@ class Service:
             res = self.game_call(ctx, "quest_requirements", {"ids": ids} if ids else {"title": title},
                                  timeout=QUEST_REQUIREMENTS_WAIT_S)
             return format_quest_requirements(title or str(qid), res), not res or bool(res.get("error"))
+        if name == "quest_not_offered":
+            return self._quest_not_offered(ctx, args)
         if name == "long_route":
             return self._long_route(ctx, args)
         if name == "gear_upgrades":
@@ -3346,6 +3426,7 @@ class Service:
                      **({"shareRoute": True} if ctx.share_route and ctx.marks else {}),
                      **({"marksMore": True} if getattr(ctx, "route_more", False) and ctx.route_marked else {}),
                      **ctx.long_route_payload(),
+                     **({"notOffered": ctx.not_offered} if ctx.not_offered else {}),
                      "sources": ctx.used_sources(text), "actions": ctx.actions,
                      "model": model_name(model),
                      "costNote": "Claude subscription", "secs": round(time.monotonic() - started, 1),
