@@ -88,6 +88,22 @@ function M.Left()
   return n
 end
 
+-- Does the route lead out of the zone the player is in: a stop still to do on another map, or the way into another
+-- zone? It needs the ways between zones then (the window warns when the app has none).
+function M.LeavesZone()
+  local here = C_Map.GetBestMapForUnit("player")
+  if not here then return false end
+  for _, mk in ipairs(ns.char and ns.char.marks or {}) do
+    if not mk.done then
+      if mk.mapID ~= here then return true end
+      for _, t in ipairs(mk.tasks or {}) do
+        if t.kind == "travel" then return true end
+      end
+    end
+  end
+  return false
+end
+
 -- The stop the arrow leads to: the one the player chose in the list, else the first.
 -- Stops that are done stay on the list with their number, so the numbers never shift; the arrow skips them. nil
 -- when every stop is done.

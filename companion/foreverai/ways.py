@@ -10,6 +10,8 @@ from __future__ import annotations
 import heapq
 import math
 import re
+import stat
+import threading
 from pathlib import Path
 
 # a part of a map with no ground way to the rest of it: {"name", "map", "box": (x1, y1, x2, y2)}
@@ -83,7 +85,8 @@ def path(a: str, b: str, longest: int = 4) -> list[str]:
 # the pier of a boat, the tram, a portal, a flight between two flight masters the character knows. None of this is in
 # the quest data. It comes from three places:
 #   - the map add-on Leatrix Maps, when the player has it: its icons file lists every zone crossing, boat, zeppelin,
-#     tram and portal of this client with coordinates (read from the player's own AddOns folder, never shipped);
+#     tram and portal of this client with coordinates (read from the player's own AddOns folder, never shipped, and
+#     read again when it changes: IconsFile; without it the player and the model are told, see known());
 #   - WAYS above, for what it does not cover;
 #   - the game data of the question: the flight masters whose flight path the character knows, and how large each
 #     zone map is.
@@ -181,7 +184,7 @@ _ICON = re.compile(r'^\s*(?P<off>--)?\s*\{\s*"(?P<kind>Arrow|Travel[AHN]|Portal[
 _QUOTED = re.compile(r'"([^"]*)"')
 _ONTO = re.compile(r"\band onto ([^()]+)")
 _BLOCKED = ("you will die", "requires key", "horde only")
-_icon_links: dict[str, list[dict]] = {}
+_icon_links: dict[str, tuple] = {}  # faction -> (the icons they were made from, the links)
 _icons: list[dict] | None = None
 
 
@@ -269,26 +272,82 @@ def paths_inside(zone: str) -> list[str]:
 
 
 def use_icons(path) -> int:
-    """Read the crossings from the player's Leatrix Maps (None or a missing file: none). Returns how many were read."""
+    """Read the crossings from the player's Leatrix Maps (None or a missing file: none). Returns how many were read.
+    The ways read before serve until the new ones are read: a question answered meanwhile has a whole world."""
     global _icons, _dungeons
-    _icon_links.clear()
-    _icons, _dungeons = None, []
+    icons, entrances = None, []
     try:
         if path and Path(path).is_file():
             text = Path(path).read_text(encoding="utf-8", errors="replace")
-            _icons, _dungeons = read_icons(text), read_dungeons(text)
+            icons, entrances = read_icons(text), read_dungeons(text)
     except OSError:
-        _icons, _dungeons = None, []
-    return len(_icons or [])
+        icons, entrances = None, []
+    _icons, _dungeons = icons, entrances
+    _icon_links.clear()
+    return len(icons or [])
+
+
+def known() -> dict:
+    """What the app knows of the ways between zones now, for the add-on and the model: {"source": "leatrix" (every
+    crossing and ride of this client, from Leatrix Maps), "mapnotes" (the boats and zeppelins of ForeverMapNotes and
+    WAYS, no road across a border) or "builtin" (only WAYS), "count": how many ways}."""
+    icons = _icons
+    if icons:
+        return {"source": "leatrix", "count": len(icons)}
+    rides = max((len(v or []) for v in _transports.values()), default=0)
+    if rides:
+        return {"source": "mapnotes", "count": rides + len(WAYS)}
+    return {"source": "builtin", "count": len(WAYS)}
+
+
+class IconsFile:
+    """The ways file of the player's Leatrix Maps (Interface/AddOns/Leatrix_Maps/Leatrix_Maps_Icons.lua), read again
+    whenever it appears, changes or goes: a look at it costs next to nothing, so it is taken with every question, and
+    putting the folder back (or updating the add-on) works without restarting the app. The app reads the file in the
+    folder, so the add-on need not be enabled in the game."""
+
+    def __init__(self, addons_dir):
+        self.path = Path(addons_dir) / "Leatrix_Maps" / "Leatrix_Maps_Icons.lua"
+        # "read": ways were read from it; "empty": it is there, with no way the app can read; "missing": not there
+        self.state = "missing"
+        self._seen: tuple | None = ()  # the file at the last look: (size, time, id); None: not there; (): not looked at
+        self._lock = threading.Lock()
+
+    def _stamp(self) -> tuple | None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            return None
+        return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
+
+    def check(self) -> str | None:
+        """Reads the file again when it is not as it was at the last look (the first look reads it). Returns what the
+        app knows now, as a line for the log, when it read; None when nothing changed."""
+        with self._lock:
+            now = self._stamp()
+            if now == self._seen:
+                return None
+            before, self._seen = self._seen, now
+            found = use_icons(self.path if now else None)
+            self.state = "read" if found else "empty" if now else "missing"
+        what = (f"{found} crossings and rides from Leatrix Maps" if found
+                else "only the few built in (Leatrix Maps is not installed)" if now is None
+                else "only the few built in (no way could be read from Leatrix Maps' file)")
+        if before == ():
+            return what
+        return ("Leatrix Maps' file is back: " if before is None else "Leatrix Maps' file is gone: " if now is None
+                else "Leatrix Maps' file changed: ") + what
 
 
 def _links_from_icons(faction: str) -> list[dict]:
     """One-way links between zones from the icons, for a faction ("A" or "H")."""
-    if faction in _icon_links:
-        return _icon_links[faction]
-    icons = [i for i in _icons or [] if i["side"] in ("", "N", faction)
+    every = _icons  # (the ways of one reading of the file, also when it is read again meanwhile)
+    cached = _icon_links.get(faction)
+    if cached and cached[0] is every:
+        return cached[1]
+    icons = [i for i in every or [] if i["side"] in ("", "N", faction)
              and not any(word in i["note"].lower() for word in _BLOCKED)]
-    names = {i["map"]: i["zone"] for i in _icons or []}
+    names = {i["map"]: i["zone"] for i in every or []}
     links = []
     for icon in icons:
         if icon["dest"] not in names:
@@ -351,7 +410,7 @@ def _links_from_icons(faction: str) -> list[dict]:
                 links.append({**link, "b": nxt["b"], "arrive": nxt["arrive"],
                               "title": link["title"] + " (stay on board at the first stop)"})
                 break
-    _icon_links[faction] = links
+    _icon_links[faction] = (every, links)
     return links
 
 

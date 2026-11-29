@@ -2292,6 +2292,67 @@ def test_the_dungeons_for_the_characters_level_go_with_a_question(env, tmp_path)
     finally:
         ways.use_icons(None)
 
+def test_the_player_and_the_model_learn_when_the_ways_between_zones_are_missing(env, caplog):
+    """Since the player swapped Leatrix Maps for another map add-on, the app knew only the few built-in ways, said so
+    in one line of its log, and nothing else: the arrow stopped at zone borders and the model searched the web for
+    every crossing (answers of two minutes). Now the add-on is told with every status, the model with every question,
+    and putting the folder back works at the next question, without restarting the app."""
+    import logging
+    from foreverai import ways
+    svc, addons, _ = env
+    seen = []
+
+    class Client(FakeClient):
+        def chat_stream(self, model, messages, tools, search_mode, max_tokens):
+            seen.append(messages)
+            yield "text", "ok"
+
+    caplog.set_level(logging.INFO, logger="foreverai")
+    svc = Service(svc.store, None, addons, client_factory=Client, lookahead=4)
+    assert "ways between zones: only the few built in (Leatrix Maps is not installed)" in caplog.text
+    try:
+        missing = {"source": "builtin", "count": 3, "file": "missing"}
+        assert svc.status()["ways"] == missing
+
+        def ask(n, text, update=False):
+            svc.handle({"type": "question", "msgId": n, "session": "S", "nextInbox": n * 4, "conv": "w", "text": text,
+                        "news": update, "snapshot": {"player": {"level": 18}}})
+            return _wait_final(addons, n * 4)
+
+        final = ask(1, "jak dojsc do Arathi?")
+        assert final["status"]["ways"] == missing
+        system, user = seen[-1][0]["content"], seen[-1][-1]["content"]
+        block = user[user.index("# Ways between zones: missing in the app now"):user.index("# Current game state")]
+        assert "there is no Leatrix_Maps folder in Interface/AddOns now" in block
+        assert "It knows only the 3 built in" in block and "way_to and plan_route find no way into another zone" in block
+        assert "the Leatrix_Maps folder is missing, and that putting it back in Interface/AddOns is enough" in block
+        assert "the add-on need not be enabled in the game" in block
+        assert "never search the web crossing by crossing" in block
+        assert "Ways between zones" not in system  # (the system prompt stays the same all day, for the prompt cache)
+
+        # the player puts the folder back while the app runs: read with the next question, entrances and all
+        folder = addons / "Leatrix_Maps"
+        folder.mkdir()
+        (folder / "Leatrix_Maps_Icons.lua").write_text(
+            '\t\t--[[Westfall]] [1436] = {\n\t\t\t{"Dungeon", 42.5, 71.7, L["The Deadmines"], L["Dungeon"], dnTex, 17, 26},\n'
+            '\t\t\t{"Arrow", 62.0, 17.9, L["Elwynn Forest"], nil, arTex, nil, nil, nil, nil, nil, 5.4, 1429},\n\t\t},\n',
+            encoding="utf-8")
+        final = ask(2, "a teraz?")
+        assert final["status"]["ways"] == {"source": "leatrix", "count": 1, "file": "read"}
+        user = seen[-1][-1]["content"]
+        assert "# Ways between zones" not in user
+        assert "## dungeons\n- The Deadmines (dungeon, levels 17-26): entrance at Westfall 42.5, 71.7" in user
+        assert "ways between zones: Leatrix Maps' file is back: 1 crossings and rides from Leatrix Maps" in caplog.text
+        # the Refresh of the add-on's Settings looks at the file too
+        (folder / "Leatrix_Maps_Icons.lua").unlink()
+        svc.handle({"type": "status", "msgId": 3, "session": "S", "nextInbox": 12})
+        assert _wait_final(addons, 12)["status"]["ways"] == missing
+        # ... and so does the add-on's own update of a route
+        ask(4, "[Quest log changed] took [The People's Militia]. Update the route on the map.", update=True)
+        assert "# Ways between zones: missing in the app now" in seen[-1][-1]["content"]
+    finally:
+        ways.use_icons(None)
+
 def test_auction_tools_ask_the_game_and_put_a_card_up(env):
     """The whole way of "wystaw mięso na AH": the bags, the game's price check, the app's rules, the card."""
     import threading

@@ -412,6 +412,32 @@ def entity_names(snap: dict) -> list[str]:
     return out
 
 
+def render_ways(ways: dict | None) -> str:
+    """What the model is told when the app does not know the ways between zones (Service.ways_status: Leatrix Maps'
+    file is missing or has none): why, what the player can do about it, and how to give a way meanwhile. Without it
+    the model looked up every crossing of a route on the web, and the player waited two minutes for an answer."""
+    if not isinstance(ways, dict) or ways.get("source") in (None, "leatrix"):
+        return ""
+    if ways.get("file") == "empty":
+        why, short = ("its Leatrix_Maps folder in Interface/AddOns has no ways file the app can read",
+                      "it cannot read Leatrix Maps' ways file")
+        fix = "a current Leatrix Maps in Interface/AddOns brings them back"
+    else:
+        why, short = "there is no Leatrix_Maps folder in Interface/AddOns now", "the Leatrix_Maps folder is missing"
+        fix = "putting it back in Interface/AddOns is enough"
+    has = (f"only the boats and zeppelins of ForeverMapNotes and the few built in ({ways.get('count')} in all)"
+           if ways.get("source") == "mapnotes" else f"only the {ways.get('count')} built in (around Teldrassil)")
+    return ("\n\n# Ways between zones: missing in the app now\nThe app reads the ways between zones (every road across "
+            "a zone border, the boats, zeppelins, the tram, portals) and the dungeon entrances from the files of the map "
+            f"add-on Leatrix Maps, and {why}. It knows {has}, so way_to and plan_route find no way into another zone "
+            "but a flight the character knows, and no dungeon entrance is in the game data. When the player needs a way "
+            "into another zone and you have not said it yet in this conversation, say in a sentence that the app does "
+            f"not know the ways between zones because {short}, and that {fix} (the add-on need not be enabled in the "
+            "game; the app reads its folder with the next question). Give the way meanwhile from what you know of the "
+            "world and the knowledge base, as approximate (in plan_route: \"(approx.)\" in via_title); never search the "
+            "web crossing by crossing, which keeps the player waiting for minutes.")
+
+
 def render_memory(memory: list[dict] | None) -> str:
     if not memory:
         return "# Memory about the player\n(empty)"
@@ -423,12 +449,15 @@ def build_messages(question: str, snapshot: dict, history: list[dict], kb_hits: 
                    kb_date: str | None, hotfix_date: str | None, memory: list[dict] | None = None,
                    auto: bool = False, route_update: bool = False, planned: str | None = None,
                    notes: str | None = None, route_plan: dict | None = None,
-                   language: str | None = None, long_route: str | None = None) -> list[dict]:
+                   language: str | None = None, long_route: str | None = None,
+                   ways: dict | None = None) -> list[dict]:
     """``auto``: the message was sent by the add-on, not typed by the player (a decision on a proposal, a change in
     the quest log); its English words say nothing about the language to answer in. ``route_update``: the add-on's
     update of a route, for which only the game data a route needs is attached; ``planned``: the route the app planned
     again for it (the planner's text), already set as the answer's marks. ``long_route``: the long route of the
-    character (longroute.render), when they have one."""
+    character (longroute.render), when they have one. ``ways``: what the app knows of the ways between zones
+    (Service.ways_status); the model is told when they are missing (render_ways). In this message, not the system
+    prompt, which stays the same all day."""
     # the system prompt stays identical for a whole day -> providers reuse their prompt cache and a prewarmed
     # Claude Code session fits every question of the day (the client build is in the game snapshot)
     system = SYSTEM_PROMPT.format(today=now.strftime("%Y-%m-%d"),
@@ -498,7 +527,7 @@ def build_messages(question: str, snapshot: dict, history: list[dict], kb_hits: 
                 "conversations: the part on the map is its current part, and the app puts the next part on the map when "
                 "one is done. Change it with long_route when the player asks or it can no longer be done.\n" + long_route)
     user = (f"{head}: {question}\n(player time: {now.strftime('%H:%M')})\n\n{render_memory(memory)}{kept}"
-            f"{long}{render_plan(route_plan)}\n\n"
+            f"{long}{render_plan(route_plan)}{render_ways(ways)}\n\n"
             f"# Current game state\n{state}{kb_text}{again}\n\n{close}")
     msgs.append({"role": "user", "content": user})
     return msgs
