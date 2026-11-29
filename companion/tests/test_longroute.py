@@ -403,7 +403,8 @@ def test_a_new_conversation_follows_the_part_on_the_map(env):
 
 def test_another_route_in_between_does_not_finish_the_part_of_the_long_route(env):
     """The player asks for something else on the way (the way to a trainer): that route takes the map, and when it is
-    done the long route's part is not done with it. The long route waits, and goes on when the AI puts it back."""
+    done the long route's part is not done with it. The part comes back on the map by itself, with what is left of it
+    (0.10.0 waited for the AI to put it back, and the long route stood still)."""
     svc, addons, tmp, *_ = _built(env)
     from test_service import _ctx
     ctx = _ctx(svc, addons, _snapshot(marks=["1. Captain Stoutfist — Wetlands 10.5, 60.2 (40 m)"]))
@@ -411,30 +412,83 @@ def test_another_route_in_between_does_not_finish_the_part_of_the_long_route(env
     svc._char = "Magik-Realm"
     text, err = svc.run_tool(ctx, "plan_route", {"extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}],
                                                 "skip": ["Claws from the Deep", "Young Crocolisk Skins"]})
-    assert not err and "The long route's part 1 (Menethil Harbor) is off the map now" in text, text
+    assert not err and ("The long route's part 1 (Menethil Harbor) waits while this route is on the map; it is not "
+                        "done with it. Once the player is through this route, part 1 comes back on the map by itself") in text, text
     kept = svc.long_routes.get("Magik-Realm")
     assert kept["mapped"] is None and kept["current"] == 0
     assert ctx.long_route["offMap"] is True and "card" not in ctx.long_route_payload()["longRoute"]
-    assert "[the current part, not on the map: long_route go puts it there]" in svc.run_tool(ctx, "long_route", {"op": "show"})[0]
+    assert ("[the current part, waiting while another route is on the map: it comes back by itself once that route is "
+            "done, or at once with long_route go]") in svc.run_tool(ctx, "long_route", {"op": "show"})[0]
     # parts added meanwhile leave the map as it is
     ctx2 = _ctx(svc, addons, _snapshot())
     ctx2.conv = "c"
     text, err = svc.run_tool(ctx2, "long_route", {"op": "add", "parts": [
         {"title": "Crushing", "zone": "Wetlands", "quests": ["Crushing the Crown"]}]})
     assert not err and not ctx2.marks and "Part 1 on the map now" not in text
-    # the trainer's route is done: nothing of the long route moves on
-    svc._plans()["c"] = {"extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}]}
+    # the trainer's route is done: the part is on the map again, not done, with its quests still to pick up
+    assert svc._plans()["c"]["extra"][0]["title"] == "Trainer"  # (the route the update plans again: the trainer's)
     d = _ask(svc, addons, 5, "[Quest log changed] the trainer is done. Update the route on the map.",
              _snapshot(marks=["1. Trainer — Wetlands 11.0, 59.0 (done)"]), auto=True, news="Updating the route", fast=True)
-    assert "Long route" not in str(d.get("text"))
+    assert d["text"] == "Long route: part 1 of 3, Menethil Harbor, on the map again.", d
+    assert {t.get("quest") for m in d["marks"] for t in m.get("tasks") or []} == {"Claws from the Deep",
+                                                                                  "Young Crocolisk Skins"}
+    assert d["routePlanned"] is True and d["longRoute"]["current"] == 1 and "offMap" not in d["longRoute"]
     kept = svc.long_routes.get("Magik-Realm")
-    assert kept["current"] == 0 and not kept["parts"][0].get("done")
-    # put back: the part is on the map again
-    ctx3 = _ctx(svc, addons, _snapshot())
-    ctx3.conv = "c"
-    text, err = svc.run_tool(ctx3, "long_route", {"op": "go", "part": 1})
-    assert not err and "Part 1 on the map now" in text and ctx3.marks
-    assert svc.long_routes.get("Magik-Realm")["mapped"] == 0 and "offMap" not in ctx3.long_route
+    assert kept["current"] == 0 and kept["mapped"] == 0 and not kept["parts"][0].get("done")
+    # its stops done, the long route goes on as ever
+    d = _ask(svc, addons, 7, UPDATE, _done_snapshot(301, 302), auto=True, news="Next part of the long route", fast=True)
+    assert d["text"] == "Long route: part 2 of 3, Dun Modr."
+    assert svc.long_routes.get("Magik-Realm")["parts"][0]["done"] is True
+
+
+def test_a_route_of_the_models_own_that_does_the_part_goes_on_to_the_next_part(env):
+    """The AI planned the part again by itself, with more on it (the quests of a dungeon to pick up first): the part
+    left the map, and when that route was done the long route stood still (0.10.0). Done with the part's quests, that
+    route hands over to the next part."""
+    svc, addons, tmp, *_ = _built(env)
+    from test_service import _ctx
+    ctx = _ctx(svc, addons, _snapshot(marks=["1. Captain Stoutfist — Wetlands 10.5, 60.2 (40 m)"]))
+    ctx.conv = "c"
+    svc._char = "Magik-Realm"
+    text, err = svc.run_tool(ctx, "plan_route", {"new_quests": ["Claws from the Deep", "Young Crocolisk Skins"],
+                                                "extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}]})
+    assert not err and "part 1 comes back on the map by itself" in text, text
+    assert svc._plans()["c"]["new_quests"] == ["Claws from the Deep", "Young Crocolisk Skins"]
+    # the route is done, the part's quests with it: part 1 is done, and part 2 goes on the map
+    d = _ask(svc, addons, 5, UPDATE, _done_snapshot(301, 302, marks=["1. Trainer — Wetlands 11.0, 59.0 (done)",
+                                                                     "2. Captain Stoutfist — Wetlands 10.5, 60.2 (done)"]),
+             auto=True, news="Next part of the long route", fast=True)
+    assert d["text"] == "Long route: part 2 of 2, Dun Modr.", d
+    assert {t.get("quest") for m in d["marks"] for t in m.get("tasks") or []} == {"The Dark Iron War", "Fall of Dun Modr"}
+    kept = svc.long_routes.get("Magik-Realm")
+    assert kept["current"] == 1 and kept["mapped"] == 1 and kept["parts"][0]["done"] is True
+    # in a new conversation too, which has no plan of its own: the part on the map is planned from the long route
+    d = _ask(svc, addons, 7, UPDATE.replace("part 1", "part 2"),
+             _done_snapshot(301, 302, 311, 312, marks=["1. Longbraid the Grim — Wetlands 49.8, 18.3 (done)"]),
+             auto=True, news="Next part of the long route", fast=True, conv="other")
+    assert d["text"] == "Long route finished: Level 25 to 27."
+
+
+def test_a_route_in_between_in_another_conversation_gives_the_part_back_too(env):
+    """The player started a new conversation while a route of something else was on the map: when that route is done,
+    the part comes back on the map there too, though that conversation has no plan of its own."""
+    svc, addons, tmp, *_ = _built(env)
+    from test_service import _ctx
+    ctx = _ctx(svc, addons, _snapshot(marks=["1. Captain Stoutfist — Wetlands 10.5, 60.2 (40 m)"]))
+    ctx.conv = "c"
+    svc._char = "Magik-Realm"
+    text, err = svc.run_tool(ctx, "plan_route", {"extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}],
+                                                "skip": ["Claws from the Deep", "Young Crocolisk Skins"]})
+    assert not err and svc.long_routes.get("Magik-Realm")["mapped"] is None
+    # stops still to do on the map: the route in between is not done, and nothing of the long route is planned
+    d = _ask(svc, addons, 5, "[Quest log changed] level 25. Update the route on the map.",
+             _snapshot(marks=["1. Trainer — Wetlands 11.0, 59.0 (300 m)"]), auto=True, news="Updating the route",
+             fast=True, conv="new")
+    assert "Long route" not in str(d.get("text")) and svc.long_routes.get("Magik-Realm")["mapped"] is None
+    d = _ask(svc, addons, 7, UPDATE, _snapshot(marks=["1. Trainer — Wetlands 11.0, 59.0 (done)"]), auto=True,
+             news="Next part of the long route", fast=True, conv="new")
+    assert d["text"] == "Long route: part 1 of 2, Menethil Harbor, on the map again.", d
+    assert svc.long_routes.get("Magik-Realm")["mapped"] == 0
 
 
 def test_the_tool_schema_has_properties_for_every_object():

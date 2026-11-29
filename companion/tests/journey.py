@@ -646,7 +646,8 @@ class Journey:
         assert not err, text_out
         self.plan_text = text_out
         self.sim.deliver({"kind": "answer", "final": True, "msgId": msg["msgId"], "text": "The route is on the map.",
-                          "marks": ctx.marks, "marksReplace": True, "track": ctx.track, "routePlanned": True})
+                          "marks": ctx.marks, "marksReplace": True, "track": ctx.track, "routePlanned": True,
+                          **ctx.long_route_payload()})  # (a long route whose part this route takes off the map)
         self.sim.run(4)
         self.note("route: " + ", ".join(self.titles()))
         self.check("after planning")

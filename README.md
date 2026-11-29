@@ -90,6 +90,7 @@ A long route for the evening, or for the week: parts in order, each the quests o
 - The route is kept by the app for your character: it survives a `/reload`, a new conversation and a restart. **Long route 2/6 -> 29** on the strip above the text field shows where you are; **parts** shows the whole route again, and two clicks on its **x** end it.
 - "I don't want the Stonetalon part." "Skip to Menethil Harbor." "Add a part for the Deadmines at the end." The route changes, and the levels after it are counted again.
 - A quest that opens at a higher level waits for that level, and comes on the route when you have it.
+- Something else first ("take me to the trainer"): that route has the map for a while, and when it is done the part comes back with what is left of it. Quests you took on the way come on the part when its stops are done, and a part you finished while the app was closed goes on to the next one once the app runs again.
 - "Take me through Blackfathom Deeps on the way." A dungeon is a part of its own (with DungeonJournal): its quests are picked up on the way, its entrance is the last stop, done once you are inside with your group, and the creatures of a run in a group of five count towards the levels. The part after it turns the quests in; it goes on the map once you are out of the dungeon, not while you are still in there.
 
 </td>
