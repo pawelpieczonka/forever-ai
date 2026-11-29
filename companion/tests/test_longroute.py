@@ -191,6 +191,58 @@ def test_the_long_route_of_each_character_is_kept_in_a_file(tmp_path, monkeypatc
     assert store.drop("Magik-Realm") and longroute.Store().get("Magik-Realm") is None and not store.drop("Magik-Realm")
 
 
+def test_the_long_route_follows_the_character_when_its_realm_goes_missing(tmp_path, monkeypatch):
+    """Since client 1.60.1 the game gives no realm name: the character comes as "Magik-" (characters.py)."""
+    monkeypatch.setenv("FOREVERAI_DATA", str(tmp_path))
+    path = tmp_path / "long_routes.json"
+    path.write_text(json.dumps({"Magik-Realm": {"id": "a1", "made": 100, "parts": []}}))
+    assert longroute.Store().get("Magik-")["id"] == "a1"
+    assert list(json.loads(path.read_text())) == ["Magik-"]
+    # a route under each key: the one made last (a new long route replaces the one before)
+    path.write_text(json.dumps({"Magik-": {"id": "new", "made": 200, "parts": []},
+                                "Magik-Realm": {"id": "old", "made": 100, "parts": []}}))
+    assert longroute.Store().get("Magik-Realm")["id"] == "new" and list(json.loads(path.read_text())) == ["Magik-Realm"]
+    # ended under the key it has now, it is gone under the old one too
+    path.write_text(json.dumps({"Magik-Realm": {"id": "a1", "made": 100, "parts": []}}))
+    assert longroute.Store().drop("Magik-") and json.loads(path.read_text()) == {}
+    # two characters of one name on two realms the app knows: each has their own, a key with no realm neither's
+    path.write_text(json.dumps({"Magik-Realm": {"id": "r1", "made": 1, "parts": []},
+                                "Magik-Other": {"id": "r2", "made": 2, "parts": []}}))
+    store = longroute.Store()
+    assert store.get("Magik-Realm")["id"] == "r1" and store.get("Magik-Other")["id"] == "r2" and store.get("Magik-") is None
+
+
+def test_a_part_plans_nothing_far_above_the_character_that_it_does_not_name():
+    """From the game (27-28.11): a part of a level 33 character's long route took the next part of a chain, four levels
+    above, from the NPC a quest of the part was turned in to, planned its objectives once it was in the quest log, and
+    wanted another one, six levels above, from an NPC further on. Here the character is level 25."""
+    from foreverai.route import plan_route
+    log = [{"id": 290, "title": "The Lost Ingots", "level": 26, "status": "READY TO TURN IN",
+            "turnIn": "Glorin Steelbrow (Wetlands 10.6, 60.6)",
+            "next": "[Blessed Arm] (level 29) from Glorin Steelbrow (Wetlands 10.6, 60.6)", "nextId": 291},
+           {"id": 292, "title": "Daily Delivery", "level": 25, "status": "READY TO TURN IN",
+            "turnIn": "Karl Boran (Wetlands 11.0, 58.0)",
+            "next": "[Far Errand] (level 31) from Harlo (Wetlands 30.0, 40.0)", "nextId": 293}]
+    snap = _snapshot(quests=log)
+    route = _route_of([{"title": "Menethil Harbor", "zone": "Wetlands", "quests": ["The Lost Ingots", "Daily Delivery"]}], snap)
+
+    def planned(s):
+        args = longroute.part_args(route, 0, s)
+        return plan_route(s, **{k: args[k] for k in ("new_quests", "skip", "first", "last", "then") if k in args})
+    res = planned(snap)
+    glorin = next(st for st in res["stops"] if st["title"] == "Glorin Steelbrow")
+    assert [(t["kind"], t["quest"]) for t in glorin["tasks"]] == [("turn_in", "The Lost Ingots"), ("pick_up", "Blessed Arm")]
+    assert glorin["what"].endswith("then pick up [Blessed Arm] (level 29, for later)")
+    assert "Harlo" not in [st["title"] for st in res["stops"]] and "[Far Errand]: level 31, for later" in res["left_out"]
+    # taken, it is in the quest log for later: the part plans nothing of it
+    later = _snapshot(routeDone=[290, 292], quests=[
+        {"id": 291, "title": "Blessed Arm", "level": 29, "status": "in progress", "objectives": "0/8 Fen Creeper slain [TO DO]",
+         "turnIn": "Glorin Steelbrow (Wetlands 10.6, 60.6)",
+         "whereToGet": ["Fen Creeper: kill Fen Creeper (level 28) — Wetlands 30.0, 50.0 (900 m, 12 spawn points in your zone)"]}])
+    res = planned(later)
+    assert res["stops"] == [] and "[Blessed Arm]: level 29, for later" in res["left_out"]
+
+
 # ------------------------------------------------------------------------ the tool, through the app
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -255,6 +307,30 @@ def _built(env):
     svc.game_call = _game(asked)
     d = _ask(svc, addons, 1, "Make me a route from 25 to 27", _snapshot())
     return svc, addons, tmp, d, results, asked
+
+
+def test_parts_written_as_text_are_the_parts(env):
+    """A model that writes the parts, or a part's quests, as JSON text (tools.as_list): the parts are added, and the
+    route's skip is a list of titles, not one title."""
+    from test_service import _ctx
+    store, addons, tmp = env
+    svc = Service(store, None, addons, client_factory=FakeClient, lookahead=4)
+    svc.game_call = _game([])
+    ctx = _ctx(svc, addons, _snapshot())
+    ctx.conv, svc._char = "c", "Magik-"
+    text, err = svc.run_tool(ctx, "zone_quests", {"zone": "Wetlands", "up_to_level": 27})
+    text, err = svc.run_tool(ctx, "long_route", {"op": "new", "goal_level": 27, "title": "Level 25 to 27",
+                                                 "skip": '["The Lost Ingots", "Daily Delivery"]'})
+    assert not err, text
+    text, err = svc.run_tool(ctx, "long_route", {"op": "add", "parts": json.dumps([
+        {"title": "Menethil Harbor", "zone": "Wetlands", "quests": '["Claws from the Deep", "Young Crocolisk Skins"]'},
+        {"title": "Dun Modr", "zone": "Wetlands", "quests": "['The Dark Iron War']"}])})
+    assert not err, text
+    kept = svc.long_routes.get("Magik-")
+    assert kept["skip"] == ["The Lost Ingots", "Daily Delivery"]
+    assert [[q["title"] for q in part["quests"]] for part in kept["parts"]] == [
+        ["Claws from the Deep", "Young Crocolisk Skins"], ["The Dark Iron War"]]
+    assert "Part 1 on the map now:" in text
 
 
 def test_a_long_route_is_built_in_steps_and_its_first_part_goes_on_the_map(env):

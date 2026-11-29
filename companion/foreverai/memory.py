@@ -10,6 +10,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import characters
+
 MAX_ITEMS = 40
 MAX_LEN = 700
 MAX_TURNS = 60
@@ -36,18 +38,18 @@ class MemoryStore:
                 self._data = {}
 
     def _merge_same_name(self, char: str) -> None:
-        """The realm part of "Name-Realm" is not stable in this client (it has reported different realm names for the
-        same character), so entries saved under the same character name are folded into the current key."""
-        name = (char or "?").split("-", 1)[0]
-        others = [k for k in self._data if k != char and k.split("-", 1)[0] == name]
-        if not others:
-            return
-        items = self._data.setdefault(char, [])
-        for k in others:
-            for it in self._data.pop(k):
+        """The realm part of "Name-Realm" is not stable in this client (since 1.60.1 it is empty), so entries saved
+        under another key of the same character are folded into the current key (characters.fold)."""
+        def merge(items, more) -> list:
+            items = list(items or [])
+            for it in more if isinstance(more, list) else []:
                 if any(i["text"].lower() == it["text"].lower() for i in items):
                     continue
                 items.append(dict(it, id=max([i["id"] for i in items] or [0]) + 1))
+            return items
+        if not characters.fold(self._data, char, merge):
+            return
+        items = self._data.setdefault(char, [])
         items.sort(key=lambda i: (i.get("at", ""), i["id"]))
         for n, it in enumerate(items, 1):
             it["id"] = n
@@ -77,6 +79,7 @@ class MemoryStore:
 
     def delete(self, char: str, item_id: int) -> bool:
         with self._lock:
+            self._merge_same_name(char or "?")
             items = self._data.get(char or "?", [])
             before = len(items)
             items[:] = [i for i in items if i["id"] != int(item_id)]
@@ -85,6 +88,7 @@ class MemoryStore:
 
     def clear(self, char: str) -> None:
         with self._lock:
+            self._merge_same_name(char or "?")  # (what another key of the character holds goes too)
             self._data[char or "?"] = []
             _atomic_write(self.path, self._data)
 

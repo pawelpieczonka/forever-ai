@@ -403,17 +403,20 @@ def test_prefetched_sources_only_when_used(env):
     assert [x["url"] for x in ctx.used_sources("The Barrow Deeps raid opens on 9 December.")] == ["u2", "u3"]
 
 def test_memory_follows_character_across_realm_names(tmp_path):
+    """Since client 1.60.1 the game gives no realm name ("Aldric-"): the memory of the key with the realm comes along.
+    Two realm names the app knows both of are two characters of one name (test_characters.py)."""
     from foreverai.memory import MemoryStore
     m = MemoryStore(tmp_path / "memory.json")
     m.add("Aldric-Old Realm", "Build: Beast Mastery by Gladius Gaming")
-    m.add("Aldric-New Realm", "Goal: level 10 today")
+    m.add("Aldric-", "Goal: level 10 today")
     m.add("Other-New Realm", "Another character")
-    texts = [i["text"] for i in m.get("Aldric-New Realm")]
-    assert texts == ["Build: Beast Mastery by Gladius Gaming", "Goal: level 10 today"] or \
-           sorted(texts) == sorted(["Build: Beast Mastery by Gladius Gaming", "Goal: level 10 today"])
-    assert [i["id"] for i in m.get("Aldric-New Realm")] == [1, 2]
+    texts = [i["text"] for i in m.get("Aldric-")]
+    assert texts == ["Build: Beast Mastery by Gladius Gaming", "Goal: level 10 today"]
+    assert [i["id"] for i in m.get("Aldric-")] == [1, 2]
     assert "Aldric-Old Realm" not in m._data and m.get("Other-New Realm")[0]["text"] == "Another character"
-    assert MemoryStore(tmp_path / "memory.json").get("Aldric-New Realm") == m.get("Aldric-New Realm")
+    assert MemoryStore(tmp_path / "memory.json").get("Aldric-") == m.get("Aldric-")
+    m.add("Other-Old Realm", "A namesake on another realm")
+    assert [i["text"] for i in m.get("Other-New Realm")] == ["Another character"]
 
 def test_addon_options_and_set_option(env):
     """The model looks the option up in the game, then proposes a validated change."""

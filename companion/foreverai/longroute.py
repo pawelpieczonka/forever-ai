@@ -22,9 +22,10 @@ import re
 import time
 from typing import Any
 
-from . import config
+from . import characters, config
 from .progress import MIN_PACE_S, duration, level_xp, recent, table_scale
 from .route import refusal, refusals
+from .tools import as_list
 
 FILE_NAME = "long_routes.json"
 MAX_PARTS = 12
@@ -69,10 +70,9 @@ def _clip(text: Any, n: int) -> str:
 
 
 def _titles(value: Any) -> list[str]:
-    if isinstance(value, str):
-        value = [value]
-    return [_clip(v.get("title") if isinstance(v, dict) else v, 80) for v in value or []
-            if _clip(v.get("title") if isinstance(v, dict) else v, 80)] if isinstance(value, list) else []
+    value = as_list(value) if isinstance(value, (str, list)) else []  # (also a list written as text: tools.as_list)
+    return [_clip(v.get("title") if isinstance(v, dict) else v, 80) for v in value
+            if _clip(v.get("title") if isinstance(v, dict) else v, 80)]
 
 
 # ------------------------------------------------------------------------ XP
@@ -656,6 +656,15 @@ def waiting(route: dict, i: int, snapshot: dict) -> list[str]:
 
 
 # ------------------------------------------------------------------------ the file
+def _newer(kept: Any, other: Any) -> Any:
+    """Of two long routes of one character, the one made last (a long route made anew replaces the one before)."""
+    if not isinstance(other, dict):
+        return kept
+    if not isinstance(kept, dict):
+        return other
+    return other if _num(other.get("made")) > _num(kept.get("made")) else kept
+
+
 class Store:
     """The long route of each character, in one file of the data folder (kept across restarts of the app)."""
 
@@ -671,16 +680,24 @@ class Store:
                 self._routes = {}
         return self._routes
 
+    def _of(self, char: str) -> dict:
+        """The routes, with the one this character had under another key of it (from before its realm went missing
+        from the key) under the key it has now (characters.fold); of two, the one made last."""
+        routes = self._all()
+        if characters.fold(routes, char or "", _newer):
+            self._save()
+        return routes
+
     def get(self, char: str) -> dict | None:
-        route = self._all().get(char or "")
+        route = self._of(char).get(char or "")
         return route if isinstance(route, dict) and isinstance(route.get("parts"), list) else None
 
     def put(self, char: str, route: dict) -> None:
-        self._all()[char or ""] = route
+        self._of(char)[char or ""] = route
         self._save()
 
     def drop(self, char: str) -> bool:
-        gone = self._all().pop(char or "", None) is not None
+        gone = self._of(char).pop(char or "", None) is not None
         if gone:
             self._save()
         return gone
