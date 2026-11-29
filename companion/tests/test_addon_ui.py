@@ -314,6 +314,191 @@ def test_settings_list_the_add_ons_it_works_with_and_whether_each_is_loaded(tmp_
     assert "Questie  quests around you and in other zones, where their targets are, routes" in sim.texts()
     sim.close()
 
+# the Leatrix Maps line of the Settings tab as the add-on wrote it, whether it runs into the line below it, and
+# whether the game cut it short
+LEATRIX = r"""
+local line, below
+local f = EnumerateFrames()
+while f do
+  for _, r in ipairs(f:GetNumRegions() < 200 and { f:GetRegions() } or {}) do -- (not the cells of the data block)
+    local t = r:GetObjectType() == "FontString" and r:GetText()
+    if t and t:find("ReadyCheck", 1, true) and t:find("Leatrix Maps", 1, true) then line = r end
+    if t and t:find("ReadyCheck", 1, true) and t:find("Auctionator", 1, true) then below = r end
+  end
+  f = EnumerateFrames(f)
+end
+return line:GetText(), line:GetBottom() >= below:GetTop(), line:IsTruncated(), line:GetHeight()
+"""
+WAYS_MISSING = {"source": "builtin", "count": 3, "file": "missing"}
+WAYS_READ = {"source": "leatrix", "count": 152, "file": "read"}
+
+def _status(sim, ways):
+    """A status from the app, the way it arrives with every reply (no "ways": an app older than 0.10.1)."""
+    sim.lua("ForeverAI.OnMessage(...)", {"kind": "status", "final": True, "status": {
+        "provider": "openrouter", "model": "openai/gpt-6-luna", "searchMode": "auto", **({"ways": ways} if ways else {})}})
+    sim.run(1)
+
+def test_the_leatrix_maps_line_says_whether_the_app_has_its_file(tmp_path):
+    """The app reads the ways between zones from Leatrix Maps' file whether or not the add-on is enabled in the game,
+    and the line said only whether it was loaded: the player who swapped it for another map add-on was never told
+    that the app had lost every way between zones. The line says what the app has now, and, when it has none, why
+    and that the folder alone is enough."""
+    install_game(tmp_path / "game", pool=40)
+    sim = Sim(tmp_path / "game", clock=datetime(2026, 11, 29, 12, 0)).start()
+    sim.lua("local loaded = C_AddOns.IsAddOnLoaded "
+            "C_AddOns.IsAddOnLoaded = function(n) return (LEATRIX_LOADED and n == 'Leatrix_Maps') or loaded(n) end")
+    sim.slash("/fai")
+    sim.click("Settings")
+    tick, cross = "ReadyCheck-Ready:", "ReadyCheck-NotReady:"
+    warning = ("\n|cffffc060Without it the app knows only 3 ways between zones, so routes into other zones are only "
+               "approximate. The Leatrix_Maps folder in Interface\\AddOns is enough, even with the add-on disabled in the "
+               "game.|r")
+
+    heights = {}
+
+    def line(ways, loaded=False):
+        sim.lua("LEATRIX_LOADED = ...", loaded)
+        _status(sim, ways)
+        text, clear, cut, height = sim.lua(LEATRIX)
+        assert clear and not cut, ways  # a line that wraps pushes the next one down; nothing is cut off
+        heights[_s(text)] = height
+        return _s(text)
+
+    old = line(None)  # an app that does not say: whether the add-on is loaded, as before
+    assert cross in old and old.endswith("tram, dungeons (not loaded)|r")
+    gone = line(WAYS_MISSING)
+    assert cross in gone and gone.endswith("tram, dungeons (no Leatrix_Maps folder)|r" + warning)
+    assert heights[gone] > heights[old] * 2  # (the warning takes lines of its own, and the next line is below them)
+    off = line(WAYS_READ)  # the add-on disabled in the game, its folder there: the app has every way
+    assert tick in off and off.endswith("tram, dungeons (not loaded; the app reads its file: 152 ways)|r")
+    on = line(WAYS_READ, loaded=True)
+    assert tick in on and on.endswith("tram, dungeons (the app reads its file: 152 ways)|r")
+    unread = line({"source": "builtin", "count": 3, "file": "empty"})
+    assert cross in unread and unread.endswith("tram, dungeons (the app cannot read the ways in its file)|r" + warning)
+    # loaded in the game, and the app sees no folder: the app looks into another game folder than the one played
+    elsewhere = line(WAYS_MISSING, loaded=True)
+    assert cross in elsewhere and "(loaded, but the app finds no Leatrix_Maps folder)|r" + warning in elsewhere
+    # a narrow window and the largest font: the warning wraps, and the lines below make room for it
+    sim.lua("ForeverAIFrame:SetSize(380, 600)")
+    sim.click("15")
+    sim.run(1)
+    assert line(WAYS_MISSING).endswith(warning)
+    assert sim.errors == []
+    sim.close()
+
+# a click on the x of the chip that explains itself (the warning); false when no such chip is shown
+CHIP_X = r"""
+local f = EnumerateFrames()
+while f do
+  if f.hint and f.close and f:IsVisible() then f.close:Click() return true end
+  f = EnumerateFrames(f)
+end
+return false
+"""
+
+def test_the_route_strip_warns_when_a_route_leaves_the_zone_without_the_ways(tmp_path):
+    """Without Leatrix Maps the arrow no longer led into the next zone and the player did not know why. When the
+    route leads out of the zone the player is in and the app knows no ways between zones, the strip says so, with
+    why and what to do over it; a route in the player's own zone needs no ways, and says nothing."""
+    install_game(tmp_path / "game", pool=40)
+    sim = Sim(tmp_path / "game", clock=datetime(2026, 11, 29, 12, 0)).start()
+    sim.slash("/fai")
+    warn = "No ways between zones: Leatrix Maps not found"
+    here = '{ title = "Gwennyth Bly\'Leggonde", x = 37.5, y = 41.2 }'
+    there = '{ title = "Maestra\'s Post", zone = "Ashenvale", x = 36.6, y = 32.6 }'
+
+    def route(*stops):
+        sim.lua("ForeverAI.UI.MarksCard({ %s })" % ", ".join(stops))
+        sim.run(1)
+        return sim.texts()
+
+    _status(sim, WAYS_MISSING)
+    texts = route(here)  # the player's own zone (Darkshore)
+    assert "Route (1)" in texts and warn not in texts
+    texts = route(here, there)
+    assert "Route (2)" in texts and warn in texts
+    sim.hover(warn)  # why, and what to do
+    tip = "\n".join(sim.texts())
+    assert "The ForeverAI app knows only 3 ways between zones: it reads them from Leatrix Maps, and it finds no " \
+           "Leatrix_Maps folder in Interface\\AddOns." in tip
+    assert "This route goes into another zone, so its way there is only approximate" in tip
+    assert "The Leatrix_Maps folder in Interface\\AddOns is enough, even with the add-on disabled in the game." in tip
+    sim.leave()
+    assert "This route goes into another zone" not in "\n".join(sim.texts())
+    # the folder is put back: the next status says so, and the warning goes without the route changing
+    _status(sim, WAYS_READ)
+    assert warn not in sim.texts() and "Route (2)" in sim.texts()
+    _status(sim, WAYS_MISSING)
+    assert warn in sim.texts()
+    _status(sim, {"source": "builtin", "count": 3, "file": "empty"})
+    assert "No ways between zones: Leatrix Maps unreadable" in sim.texts()
+    _status(sim, None)  # an app older than 0.10.1 does not say: no warning
+    assert not any(t.startswith("No ways between zones") for t in sim.texts())
+    _status(sim, WAYS_MISSING)
+    # the stop in the player's zone is done: the rest is in Ashenvale; the player walks there, and needs no ways now
+    texts = route(there)
+    assert warn in texts
+    sim._wow.player.mapID, sim._wow.player.zone = 1440, "Ashenvale"
+    sim._wow.fire(b"ZONE_CHANGED_NEW_AREA")
+    sim.run(1)
+    assert warn not in sim.texts() and "Route (1)" in sim.texts()
+    sim._wow.player.mapID, sim._wow.player.zone = 1439, "Darkshore"
+    sim._wow.fire(b"ZONE_CHANGED_NEW_AREA")
+    sim.run(1)
+    assert warn in sim.texts()
+    # the way into another zone as a stop of its own, in the player's zone, leads out of it too
+    texts = route('{ title = "To Ashenvale", x = 43.5, y = 92.0, tasks = { { kind = "travel", zone = "Ashenvale" } } }')
+    assert warn in texts
+    # its x hides it until /reload, also for the next route
+    assert sim.lua(CHIP_X) is True
+    sim.run(1)
+    assert warn not in sim.texts() and "Route (1)" in sim.texts()
+    assert warn not in route(here, there)
+    sim.reload()
+    sim.slash("/fai")
+    sim.run(2)
+    assert warn in sim.texts()  # (the last status is kept with the saved variables)
+    assert sim.errors == []
+    sim.close()
+
+def test_putting_leatrix_maps_back_ends_the_warning_without_restarting_the_app(tmp_path):
+    """End to end, through the real app: without the folder a route into Ashenvale is flagged, and Settings say why.
+    The player puts the folder back (the add-on stays off in the game) and asks again: the app has read it, the
+    warning is gone and the line says that the app reads the file."""
+    from addonsim import App
+    from foreverai import ways
+    game, data = tmp_path / "game", tmp_path / "data"
+    warn = "No ways between zones: Leatrix Maps not found"
+    mark = {"text": "Marked Maestra's Post.", "tools": [{"name": "mark_on_map", "args": {
+        "title": "Maestra's Post", "zone": "Ashenvale", "x": 36.6, "y": 32.6}}]}
+    try:
+        with App(game, data, replies=[mark, mark], pool=60):
+            sim = Sim(game, realtime=True, clock=datetime(2026, 11, 29, 12, 0)).start()
+            try:
+                sim.ask("Where is Maestra's Post?")
+                sim.wait_answer(60)
+                assert warn in sim.texts() and "Route (1)" in sim.texts()
+                folder = game / "Interface" / "AddOns" / "Leatrix_Maps"
+                folder.mkdir()
+                (folder / "Leatrix_Maps_Icons.lua").write_text(
+                    '\t\t--[[Darkshore]] [1439] = {\n'
+                    '\t\t\t{"Arrow", 43.5, 92.0, L["Ashenvale"], nil, arTex, nil, nil, nil, nil, nil, 3.1, 1440},\n'
+                    '\t\t},\n\t\t--[[Ashenvale]] [1440] = {\n'
+                    '\t\t\t{"Arrow", 28.9, 13.6, L["Darkshore"], nil, arTex, nil, nil, nil, nil, nil, 0, 1439},\n'
+                    '\t\t},\n', encoding="utf-8")
+                sim.ask("And now?")
+                sim.wait_answer(60)
+                assert warn not in sim.texts() and "Route (1)" in sim.texts()
+                sim.click("Settings")
+                text = _s(sim.lua(LEATRIX)[0])
+                assert "ReadyCheck-Ready:" in text and text.endswith("(not loaded; the app reads its file: 2 ways)|r")
+                assert sim.errors == []
+            finally:
+                sim.close()
+        assert ways.known() == {"source": "leatrix", "count": 2}
+    finally:
+        ways.use_icons(None)
+
 def test_the_arrow_keys_bring_back_what_was_sent_before(tmp_path):
     """"Jak daję strzałkę w górę, to powinno dawać wiadomość wyżej i wyżej i wyżej, taka historia jak w cmd, żebym mógł
     wysłać ponownie wiadomości, które wcześniej wysłałem"."""

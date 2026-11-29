@@ -798,11 +798,11 @@ class Service:
         self.kb = kb
         self.addons_dir = Path(addons_dir)
         self._notes_lock, self._noting = threading.Lock(), set()  # conversations whose notes are being written
-        # the ways between zones of this client, when the player has the map add-on that lists them
+        # the ways between zones of this client, when the player has the map add-on that lists them (its file is
+        # looked at again with every question: putting it back works without restarting the app)
         from . import ways
-        found = ways.use_icons(self.addons_dir / "Leatrix_Maps" / "Leatrix_Maps_Icons.lua")
-        log.info("ways between zones: %s", f"{found} crossings and rides from Leatrix Maps" if found
-                 else "only the few built in (Leatrix Maps is not installed)")
+        self.ways_file = ways.IconsFile(self.addons_dir)
+        self.check_ways()
         # other add-ons of the player whose data files the app reads (their tables are private to them in the game)
         self.map_notes, self.pet_skills = MapNotes(self.addons_dir), PetSkills(self.addons_dir)
         if self.map_notes.installed():
@@ -1258,11 +1258,27 @@ class Service:
             "kbPages": self.kb.count_pages() if self.kb else 0,
             "addonSV": self.addon_sv(),
             "memory": self.memory.get(self._char),
+            "ways": self.ways_status(),  # the add-on warns when the ways between zones are not known
             "debugLog": config.dev_mode(),  # the add-on sends its log while running against a source checkout
             **self.ai_status(),
             # a free model: the requests left today instead of the balance ({} while not known)
             **({"free": self.free_requests(fresh) or {}} if free else {}),
         }
+
+    def check_ways(self) -> None:
+        """The ways file of the player's Leatrix Maps, read again when it appeared, changed or went since the last
+        look (a look at the file, with every question)."""
+        line = self.ways_file.check()
+        if line:
+            log.info("ways between zones: %s", line)
+
+    def ways_status(self) -> dict:
+        """What the app knows of the ways between zones, for the add-on (Settings, the route strip) and the model:
+        {"source": "leatrix" | "mapnotes" | "builtin", "count", "file": "read" | "empty" | "missing" (Leatrix Maps' ways
+        file, which the app reads whether or not the add-on is enabled in the game)}."""
+        from . import ways
+        self.check_ways()
+        return {**ways.known(), "file": self.ways_file.state}
 
     def ai_status(self) -> dict:
         """The AI in use, as the game header and the minimap button show it."""
@@ -1311,6 +1327,7 @@ class Service:
         # way the model planned it, and only the game data a route needs is read again. The model checks the result
         # and says one line, instead of reading everything, calling the planner and writing an answer.
         update = self._is_route_update(msg)
+        known_ways = self.ways_status()  # (Leatrix Maps' file read again first, when it changed: routes use it)
         self._saw_log(conv, snapshot)
         snapshot = self._with_flights(str(msg.get("char") or ""), snapshot)
         pre_hits = []
@@ -1354,7 +1371,7 @@ class Service:
                                   notes=self.convs.notes(conv),
                                   route_plan=self._plans().get(conv) if snapshot.get("marks") else None,
                                   language=self._language(conv, history) if msg.get("auto") else None,
-                                  long_route=self._long_text(ctx))
+                                  long_route=self._long_text(ctx), ways=known_ways)
         self._turn = ctx
         try:
             if s.provider == "claude_code":

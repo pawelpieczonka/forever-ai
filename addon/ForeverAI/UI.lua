@@ -1388,9 +1388,15 @@ function UI.AuctionCard(items, listName)
 end
 
 ------------------------------------------------------------------------ header / footer
+local waysKey -- what the app said of the ways between zones at the last status: when it changes, the strip follows
 function UI.UpdateHeader()
   if not main then return end
   local s = ns.db.status or {}
+  local key = type(s.ways) == "table" and (tostring(s.ways.source) .. "/" .. tostring(s.ways.file)) or ""
+  if key ~= waysKey then
+    waysKey = key
+    if UI.UpdateStrip then UI.UpdateStrip() end
+  end
   if s.provider == "claude_code" then
     local c = s.claude or {}
     pill:SetText("|cffe58b6aClaude|r  " .. esc((tostring(c.model or "?"):gsub("^claude%-", ""):gsub("%-", " "))) .. "  ·  " .. esc(ns.EffortName(c.effort)))
@@ -1542,6 +1548,24 @@ function UI.RefreshMemory()
   p.empty:SetShown(mem == nil or #mem == 0)
 end
 
+------------------------------------------------------------------------ the ways between zones the app knows
+-- The app reads them (every road across a zone border, the boats, the tram, the portals) and the dungeon entrances
+-- from the files of Leatrix Maps in Interface\AddOns, whether or not that add-on is enabled in the game. Without
+-- them it knows only the few built into it, and it says so with every status: { source = "leatrix" | "mapnotes" |
+-- "builtin", count = how many ways, file = "read" | "empty" | "missing" }. nil: the app has not said (older than
+-- 0.10.1). Without this the player never learnt why the arrow no longer led into the next zone.
+local function waysInfo()
+  local w = (ns.db.status or {}).ways
+  return type(w) == "table" and w or nil
+end
+
+function UI.WaysMissing()
+  local w = waysInfo()
+  return w ~= nil and w.source ~= "leatrix"
+end
+
+local WAYS_FIX = "The Leatrix_Maps folder in Interface\\AddOns is enough, even with the add-on disabled in the game."
+
 ------------------------------------------------------------------------ settings panel
 -- The AI (provider, model, thinking level, web search, keys) is chosen in the ForeverAI app window: a change made
 -- here had to go to the app as a screenshot and its reply used up an inbox. The game shows what the app reported.
@@ -1582,10 +1606,26 @@ function UI.RefreshSettings()
   for _, b in ipairs(S.fonts) do b:SetActive(b.size == ns.db.fontSize) end
   for _, a in ipairs(S.addons or {}) do
     local loaded = C_AddOns.IsAddOnLoaded(a.folder)
+    local ok, note, warn = loaded, loaded and "" or " (not loaded)", nil
+    local w = a.folder == "Leatrix_Maps" and waysInfo()
+    if w then
+      -- the app needs only the file in its folder: the line says whether the app has it, loaded in the game or not
+      local count = tonumber(w.count) or 0
+      if w.file == "read" then
+        ok = true
+        note = string.format(" (%sthe app reads its file: %d ways)", loaded and "" or "not loaded; ", count)
+      else
+        ok = false
+        note = w.file == "empty" and " (the app cannot read the ways in its file)"
+          or loaded and " (loaded, but the app finds no Leatrix_Maps folder)" or " (no Leatrix_Maps folder)"
+        warn = string.format("Without it the app knows only %d ways between zones, so routes into other zones are "
+          .. "only approximate. %s", count, WAYS_FIX)
+      end
+    end
     -- a tick or a cross (the game's own ready-check marks: its fonts have neither sign), then what the add-on gives
     a.line:SetText(string.format("|T%s:14:14:0:-1|t %s%s|r  |cff7f8a99%s%s|r",
-      loaded and "Interface\\RaidFrame\\ReadyCheck-Ready" or "Interface\\RaidFrame\\ReadyCheck-NotReady",
-      loaded and "|cffe6e9ec" or "|cffb0b6bd", a.name, a.what, loaded and "" or " (not loaded)"))
+      ok and "Interface\\RaidFrame\\ReadyCheck-Ready" or "Interface\\RaidFrame\\ReadyCheck-NotReady",
+      ok and "|cffe6e9ec" or "|cffb0b6bd", a.name, a.what, note) .. (warn and ("\n|cffffc060" .. warn .. "|r") or ""))
   end
   S.Layout()
 end
@@ -1819,6 +1859,16 @@ local SUGGESTIONS = {
 -- chip each, above the text field, with a button that ends it. The strip slides open and closed.
 local STRIP_ROW, STRIP_GAP, CHIP_ACTION_W, CHIP_SWITCH_W = 22, 4, 34, 22
 local chips = {}
+local waysHidden -- the player closed the warning that the app knows no ways between zones (until /reload)
+
+-- why a route into another zone is only approximate when the app knows no ways between zones, and what to do
+local function waysHint(w)
+  local why = w.file == "empty" and "it cannot read the ways in the file of your Leatrix Maps"
+    or "it finds no Leatrix_Maps folder in Interface\\AddOns"
+  return string.format("The ForeverAI app knows only %d ways between zones: it reads them from Leatrix Maps, and %s. "
+    .. "This route goes into another zone, so its way there is only approximate and the arrow may not lead across."
+    .. "\n\n%s The app looks for it again with your next question.", tonumber(w.count) or 0, why, WAYS_FIX)
+end
 
 local function Chip(parent)
   local c = CreateFrame("Frame", nil, parent, "BackdropTemplate")
@@ -1844,6 +1894,19 @@ local function Chip(parent)
   c.switch.icon:SetPoint("CENTER")
   c.switch.icon:SetTexture(ROUTE_AUTO_ICON)
   c.switch:Hide()
+  -- a chip that explains itself (a warning): its words in full, and what to do, while the mouse is over it
+  c:SetScript("OnEnter", function(self)
+    if not self.hint then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText(self.hint, 1, 1, 1, 1, true)
+    GameTooltip:Show()
+    ns.ApplyTooltipFont()
+    self.hinted = true
+  end)
+  c:SetScript("OnLeave", function(self)
+    if self.hinted then GameTooltip:Hide() end
+    self.hinted = nil
+  end)
   return c
 end
 
@@ -1856,6 +1919,8 @@ local function layoutChips(items, width)
     c.dot:SetColorTexture(unpack(it.color))
     c.text:SetWidth(0)
     c.text:SetText(it.text)
+    c.hint = it.hint
+    c:EnableMouse(it.hint ~= nil) -- (only a chip with a tooltip of its own takes the mouse)
     c.close.tip, c.onClose = it.tip, it.close
     c.onAction = it.action and it.action.fn or nil
     if it.action then
@@ -2076,11 +2141,28 @@ function UI.UpdateStrip()
       } or nil,
     }
   end
+  -- the route leads into another zone, and the app knows no ways between zones (no Leatrix Maps): said where the
+  -- player looks, with why and what to do when the mouse is over it
+  local ways = waysInfo()
+  if all > 0 and not waysHidden and UI.WaysMissing() and ns.Map.LeavesZone and ns.Map.LeavesZone() then
+    items[#items + 1] = {
+      color = { 1, 0.75, 0.38, 1 },
+      text = "|cffffc060No ways between zones: Leatrix Maps " .. (ways.file == "empty" and "unreadable" or "not found") .. "|r",
+      hint = waysHint(ways),
+      tip = "Hide this warning until /reload",
+      close = function()
+        waysHidden = true
+        UI.UpdateStrip()
+      end,
+    }
+  end
   updateRoute()
   local h = layoutChips(items, math.max(100, strip:GetWidth()))
   if h > 0 then strip.full = h end
   slideStrip(h)
 end
+-- (a route may lead out of the zone the player is in now, or no longer)
+ns.On("ZONE_CHANGED_NEW_AREA", function() UI.UpdateStrip() end)
 
 local function build()
   local pos = ns.db.window
