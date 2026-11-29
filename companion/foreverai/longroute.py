@@ -482,7 +482,8 @@ def render(route: dict, snapshot: dict, est: dict | None = None, detail: bool = 
             lines.append(f"{i + 1}. {part['title']} ({where}): done.")
             continue
         state = ("" if i != cur else " [on the map now]" if route.get("mapped") == cur
-                 else " [the current part, not on the map: long_route go puts it there]")
+                 else " [the current part, waiting while another route is on the map: it comes back by itself once "
+                      "that route is done, or at once with long_route go]")
         hours = f", about {duration(e['hours'] * 3600)} of play" if e.get("hours") else ""
         if d:
             turn = (f"its quests are turned in in part {e['after'] + 1}" if e.get("after") is not None

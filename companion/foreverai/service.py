@@ -2067,11 +2067,14 @@ class Service:
         return text, False
 
     def _next_part(self, ctx: TurnContext) -> str | None:
-        """The part of the long route on the map has nothing left to do: the next part goes on the map (a part with
-        nothing to do is skipped). Returns the planner's text, None when there is no long route or this was not its
-        part; when it was the last part, the long route is finished."""
+        """The route on the map has nothing left to do: the long route goes on. When that route was the part on the
+        map, the part is done and the next part goes on the map (a part with nothing to do is skipped). When it was a
+        route of something else that took the part's place (_long_off_map), the part is not done with it: the part
+        comes back on the map with what is left of it, and only with nothing left is it done. Returns the planner's
+        text, None when there is no long route; when the last part was done, the long route is finished."""
         route = self.long_routes.get(self._char)
-        if not route or route.get("mapped") is None or route.get("mapped") != route.get("current"):
+        mapped = (route or {}).get("mapped")  # (None: another route took the part's place)
+        if not route or (mapped is not None and mapped != route.get("current")):
             return None
         parts = route["parts"]
         i = int(route["current"])
@@ -2082,6 +2085,15 @@ class Service:
             # there; the next part (their turn-ins) goes on the map once the player comes out (the add-on says so).
             return (f"The player is inside {d.get('name')}, the dungeon of part {i + 1} of the long route: its quests "
                     "are done in there. The next part, with their turn-ins, goes on the map once they come out.")
+        if mapped is None and i < len(parts):
+            text = self._plan_part(ctx, route, i)
+            if ctx.marks:
+                self.long_routes.put(self._char, route)
+                ctx.long_news = f"Long route: part {i + 1} of {len(parts)}, {parts[i]['title']}, on the map again."
+                ctx.notes.append(f"part {i + 1} of the long route is on the map again: {parts[i]['title']}")
+                self._show_long(ctx, route)
+                return (f"The route that took the place of part {i + 1} of the long route is done: the part "
+                        f"({parts[i]['title']}) is on the map again, with what is left of it.\n" + text)
         if i < len(parts):
             parts[i]["done"] = True
         while i + 1 < len(parts):
@@ -2101,6 +2113,17 @@ class Service:
         ctx.notes.append("the long route is finished")
         return None
 
+    def _long_goes_on(self, ctx: TurnContext) -> str | None:
+        """The route on the map has nothing left to do, in a conversation that did not plan it: the long route goes on
+        (_next_part), or, after its last part, it is finished (a stop still waiting on the map goes). The planner's text;
+        None with no long route."""
+        text = self._next_part(ctx)
+        if text or not ctx.long_ended:
+            return text
+        if any(_MARK_LINE.match(str(line)) and not str(line).endswith("(done)") for line in ctx.snapshot.get("marks") or []):
+            ctx.route_edit = {"clear": True}
+        return "The long route is finished: its last part is done. Say what the player can do next."
+
     def _long_text(self, ctx: TurnContext) -> str | None:
         """The long route of the character for the model's prompt (short: the parts and their levels)."""
         route = self.long_routes.get(self._char)
@@ -2108,7 +2131,8 @@ class Service:
 
     def _long_off_map(self, ctx: TurnContext) -> str:
         """Another route took the place of the long route's part on the map (the model planned one for something else,
-        or cleared the map): when that route is done, the part is not done with it. Returns a word for the model."""
+        or cleared the map): when that route is done, the part is not done with it, and comes back on the map with what
+        is left of it (_next_part). Returns a word for the model."""
         route = self.long_routes.get(self._char)
         if not route or route.get("mapped") is None:
             return ""
@@ -2117,8 +2141,9 @@ class Service:
         route["mapped"] = None
         self.long_routes.put(self._char, route)
         self._show_long(ctx, route)
-        return (f"\nThe long route's part {n} ({title}) is off the map now: this took its place. When the player "
-                f"wants to go on with the long route, put it back with long_route go part={n}.")
+        return (f"\nThe long route's part {n} ({title}) waits while this route is on the map; it is not done with it. "
+                f"Once the player is through this route, part {n} comes back on the map by itself with what is left of "
+                f"it (the next part when nothing is). long_route go part={n} puts it back at once.")
 
     def _long_reconcile(self, ctx: TurnContext) -> None:
         """The add-on's view of the long route (its longRoute section): the player ended it in the window."""
@@ -2608,9 +2633,13 @@ class Service:
             i = int(long["mapped"])
             text = self._plan_part(ctx, long, i)
             if not ctx.marks:
-                return self._next_part(ctx)
+                return self._long_goes_on(ctx)
             self.long_routes.put(self._char, long)
             return text
+        if plan is None and long and ctx.snapshot.get("marks") and not any(
+                _MARK_LINE.match(str(line)) and not str(line).endswith("(done)") for line in ctx.snapshot["marks"]):
+            # (another conversation again) the route that took the part's place is done: the long route goes on
+            return self._long_goes_on(ctx)
         if plan is None or not ctx.snapshot.get("marks"):
             return None
         if long and self._part_opened(ctx, long):

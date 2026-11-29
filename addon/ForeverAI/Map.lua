@@ -733,7 +733,10 @@ function M.Tell(done)
     -- in the dungeon of the part (its entrance was the last stop): the next part waits until the player comes out
     nextStop = string.format("%s, then the next part of the long route once you are out", tostring(part.dungeon))
   elseif not cur and long then
-    if long.current < #long.parts then
+    if long.offMap then
+      -- (a route of something else had the map: its part comes back with what is left of it, or the next one)
+      nextStop = "back to the long route"
+    elseif long.current < #long.parts then
       nextStop = string.format("part %d of the long route, %s", long.current + 1, tostring(long.parts[long.current + 1].title))
     end
     if M.NextPart then M.NextPart() end -- (after the last part: the app finishes the long route)
@@ -2056,12 +2059,14 @@ function M.UpdateSuperseded()
   asked, sentLog, sentMap, M.again = nil, nil, nil, true
   if settle then settle:Cancel() end
   settle = C_Timer.NewTimer(0.5, settled)
+  if M.NextPartAgain then M.NextPartAgain(false) end -- (an ask of the long route's next part is asked again too)
 end
 
 -- The update got no answer (the app was not running, or was just restarted): the change in the quest log still
 -- stands, so it is asked once more in a while; after that the next change in the quest log asks again, with all of it.
 function M.UpdateFailed()
   if ns.Log then ns.Log("route", "an update got no answer") end
+  if M.NextPartAgain then M.NextPartAgain(true) end -- (an ask of the long route's next part: see M.NextPart)
   if asked then base, asked = asked, nil end
   sentLog, M.again = nil, nil
   if retried then return end
@@ -2169,8 +2174,19 @@ end
 -- The stops of the part on the map are all done: the app puts the next part on the map (its planner answers at once,
 -- without the AI). An update the quest log asks for anyway (the route's switch is on) does it as well: then nothing
 -- is asked twice.
+--   * It is asked once for the stops on the map as they are. An answer that keeps the part, with stops for quests the
+--     player took on the way, brings stops of its own, and once those are done it is asked again; an answer that
+--     changes nothing is not asked again. (Asked once per part, the route stood still after such an answer.)
+--   * An ask that got no answer (the app was not running) is asked again once the app answers anything, or when the
+--     player next does something on the route: a quest taken, done or turned in, another zone. While the app stays
+--     away the player's doings ask further and further apart: a minute after the first ask that got no answer, then
+--     each time twice as long, up to a quarter of an hour. (An ask nobody answers waits 45 s, and every 2 s of it uses
+--     up an inbox of the session.)
 local NEXT_S = 2.5 -- after the last stop: the turn-in has reached the quest log by then
-local nextAsked
+local AGAIN_S, AGAIN_MAX_S = 60, 900
+local partAsked -- { id, part, stops }: the long route's part, and the stops on the map, its next part was asked for
+local nextTimer -- the ask waits for its moment
+local missed, againAt = 0, 0 -- asks that got no answer in a row; the soonest the player's doings ask again after them
 -- A dungeon part of the long route: the player is in its dungeon, or was in it and has not come out since (a
 -- /reload inside keeps it). The next part (its turn-ins) is asked for once they are out.
 function M.DungeonHolds()
@@ -2202,29 +2218,78 @@ ns.On("ZONE_CHANGED_NEW_AREA", function() C_Timer.After(1, dungeonWatch) end)
 ns.On("PLAYER_ENTERING_WORLD", function() C_Timer.After(2, dungeonWatch) end)
 ns.On("PLAYER_UNGHOST", function() C_Timer.After(1, dungeonWatch) end)
 
-function M.NextPart(outOf)
+-- the stops on the map as an ask knows them: how many there are, and the newest (a stop put on the map, or a stop that
+-- was done and is needed again, is new)
+local function stopsNow()
+  local n, newest = 0, 0
+  for _, mk in ipairs(list()) do n, newest = n + 1, math.max(newest, tonumber(mk.at) or 0) end
+  return n .. "/" .. newest
+end
+
+local function askNext(outOf)
+  nextTimer = nil
+  local long, mine = M.Long(), partAsked
+  if not (long and mine and mine.id == long.id and mine.part == long.current) or M.Left() > 0 then
+    partAsked = nil -- the long route went on, or a stop is to do again: that stop being done asks
+    return
+  end
+  if wanted() and asked then return end -- the update of the quest log that is out brings the next part
+  if (wanted() and settle) or not ns.CanSend() then -- an update may be asked first, or an answer is being written
+    nextTimer = C_Timer.NewTimer(NEXT_S, function() askNext(outOf) end)
+    return
+  end
+  asked, sentLog = base, questLog()
+  sentMap = playerSpot()
+  local last, back = long.current >= #long.parts, long.offMap and not outOf
+  if ns.Log then
+    ns.Log("route", back and "the long route asked back" or last and "the end of the long route told"
+      or "the next part of the long route asked for")
+  end
+  local said = outOf and string.format("the player came out of %s, the dungeon of part %d of the long route", outOf,
+    long.current) or back and string.format("the route that took the place of part %d of the long route is done",
+    long.current) or string.format("the stops of part %d%s are done", long.current, last and ", the last of the long route,"
+    or " of the long route")
+  M.updateMsgId = ns.Ask("[Quest log changed] " .. said .. (back and ". Put the long route back on the map." or last
+    and "." or ". Put the next part on the map."), { auto = true, news = back and "Back to the long route"
+    or last and "Finishing the long route" or "Next part of the long route", fast = true })
+end
+
+-- outOf: the dungeon of the part the player came out of; doings: the player did something on the route (after an ask
+-- that got no answer, that asks again only once its wait is over)
+function M.NextPart(outOf, doings)
   local long = M.Long()
-  if not long or nextAsked == long.current then return end
-  nextAsked = long.current
-  C_Timer.After(NEXT_S, function()
-    local now = M.Long()
-    if not now or now.current ~= long.current or M.Left() > 0 then nextAsked = nil return end
-    if wanted() and (settle or asked) then return end -- the update of the quest log brings the next part
-    if not ns.CanSend() then -- an answer is being written: once more in a moment
-      nextAsked = nil
-      C_Timer.After(NEXT_S, function() if M.Left() == 0 then M.NextPart() end end)
-      return
-    end
-    asked, sentLog = base, questLog()
-    sentMap = playerSpot()
-    local last = long.current >= #long.parts
-    if ns.Log then ns.Log("route", last and "the end of the long route told" or "the next part of the long route asked for") end
-    local said = outOf and string.format("the player came out of %s, the dungeon of part %d of the long route", outOf,
-      long.current) or string.format("the stops of part %d%s are done", long.current, last and ", the last of the long route,"
-      or " of the long route")
-    M.updateMsgId = ns.Ask("[Quest log changed] " .. said .. (last and "." or ". Put the next part on the map."),
-      { auto = true, news = last and "Finishing the long route" or "Next part of the long route", fast = true })
-  end)
+  if not long or M.Left() > 0 then return end
+  if not outOf and M.DungeonHolds() then return end -- in the dungeon of the part: asked once the player is out
+  local stops, mine = stopsNow(), partAsked
+  if mine and mine.id == long.id and mine.part == long.current and mine.stops == stops then return end
+  if doings and GetTime() < againAt then return end
+  partAsked = { id = long.id, part = long.current, stops = stops }
+  if nextTimer then nextTimer:Cancel() end
+  nextTimer = C_Timer.NewTimer(NEXT_S, function() askNext(outOf) end)
+end
+
+-- The ask of the next part (or the update that was to bring it) got no answer (missedIt), or its answer came after
+-- the quest log had changed and was not used: it is asked again (see above).
+function M.NextPartAgain(missedIt)
+  if not partAsked then return end
+  partAsked = nil
+  if missedIt then
+    missed = missed + 1
+    againAt = GetTime() + math.min(AGAIN_MAX_S, AGAIN_S * 2 ^ (missed - 1))
+  end
+end
+
+-- The app answered (anything): it is there, so a next part it could not be asked for is asked now.
+function M.Heard()
+  missed, againAt = 0, 0
+  if M.Count() > 0 then M.NextPart() end
+end
+
+local function doings()
+  if M.Count() > 0 and M.Left() == 0 then M.NextPart(nil, true) end
+end
+for _, e in ipairs({ "QUEST_ACCEPTED", "QUEST_TURNED_IN", "QUEST_REMOVED", "QUEST_LOG_UPDATE", "ZONE_CHANGED_NEW_AREA" }) do
+  ns.On(e, doings)
 end
 
 if ns.Collect and ns.Collect.sections then
