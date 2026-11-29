@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import claude_code, config, gemini, keystore, longroute, party
+from . import characters, claude_code, config, gemini, keystore, longroute, party
 from .frames import Frame, FrameAssembler
 from .inbox import encode_inbox, pool_size, write_inbox
 from .kb.store import KB
@@ -27,6 +27,7 @@ from .petskills import PetSkills, format_pet_abilities
 from .tools import (TOOLS, auction_request, format_addon_options, format_auction, format_gear_upgrades, format_sell_prices,
                     format_dungeon_plan, format_quest_requirements, format_zone_quests, next_action_id, remember_options, run_fetch, run_kb_search, sell_price_request,
                     validate_abandon, validate_mark, validate_proposal, validate_vendor)
+from .tools import as_list, list_args
 from .wowformat import bracket_names, md_to_wow
 
 log = logging.getLogger("foreverai")
@@ -1688,7 +1689,8 @@ class Service:
         ctx.phase_cb("Planning the route…")
 
         def titles(value) -> list[str]:
-            return [str(v) for v in value] if isinstance(value, list) else ([value] if isinstance(value, str) and value else [])
+            # (also a list the model wrote as text, and one kept so in a plan of an older version: tools.as_list)
+            return [str(v) for v in as_list(value)] if isinstance(value, (list, str)) else []
         try:
             end = (float(args["end_x"]), float(args["end_y"]))
         except (KeyError, TypeError, ValueError):
@@ -2263,6 +2265,11 @@ class Service:
                 self._route_plans = json.loads((config.data_dir() / "route_plans.json").read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 self._route_plans = {}
+            # (a list a model wrote as text, kept as it came by an older version: the list it is)
+            for plan in self._route_plans.values() if isinstance(self._route_plans, dict) else []:
+                for key in ("skip", "first", "last", "use", "avoid", "new_quests", "removed"):
+                    if isinstance(plan, dict) and isinstance(plan.get(key), (str, list)):
+                        plan[key] = as_list(plan[key])
         return self._route_plans
 
     def _remember_plan(self, conv: str, args: dict, route: dict) -> None:
@@ -2487,15 +2494,25 @@ class Service:
                 self._flights = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 self._flights = {}
+            if not isinstance(self._flights, dict):
+                self._flights = {}
+
+        def save() -> None:
+            try:
+                path.write_text(json.dumps(self._flights, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                log.exception("the flight masters could not be saved")
+        # (the ones kept under another key of the character, from before its realm went missing from the key: the
+        # key's own are newer)
+        moved = characters.fold(self._flights, char, lambda kept, other: kept or other)
         now = snapshot.get("flightMasters")
         if isinstance(now, list) and now:
-            if self._flights.get(char) != now:
+            if self._flights.get(char) != now or moved:
                 self._flights[char] = now
-                try:
-                    path.write_text(json.dumps(self._flights, ensure_ascii=False), encoding="utf-8")
-                except OSError:
-                    log.exception("the flight masters could not be saved")
+                save()
             return snapshot
+        if moved:
+            save()
         kept = self._flights.get(char)
         if not kept:
             return snapshot
@@ -2683,6 +2700,7 @@ class Service:
         if ctx is None:
             return "No question in progress; the tool is not available.", True
         ctx.tool_calls += 1
+        args = list_args(name, args)  # (a list the model wrote as text is that list)
         phase = claude_code.tool_phase(name)
         if name == "search_knowledge_base":
             query = str(args.get("query", ""))

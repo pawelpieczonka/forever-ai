@@ -366,7 +366,8 @@ def test_the_quest_that_follows_a_turn_in_is_on_the_route():
     route = plan_route(s)
     assert titles(route) == ["Giver", "Fandral", "Postman", "Scribe"]
     fandral, scribe = route["stops"][1], route["stops"][3]
-    assert fandral["what"] == "turn in [Teldrassil], then pick up [Grove of the Ancients]"
+    # (seven levels above the level 10 character: taken where the quest before it is turned in, for later)
+    assert fandral["what"] == "turn in [Teldrassil], then pick up [Grove of the Ancients] (level 17, for later)"
     # (the pick-up says which quest opens it: its NPC does not offer it before that is turned in)
     assert fandral["tasks"] == [{"kind": "turn_in", "quest": "Teldrassil", "id": 1},
                                 {"kind": "pick_up", "quest": "Grove of the Ancients", "id": 952, "after": 1}]
@@ -796,6 +797,81 @@ def test_a_next_part_the_player_is_through_with_is_not_picked_up_again():
     picks = lambda route: [t for st in route["stops"] for t in st["tasks"] if t["kind"] == "pick_up"]
     assert [t["id"] for t in picks(plan_route(s))] == [5]
     assert picks(plan_route(dict(s, through=[5]))) == [] and picks(plan_route(dict(s, routeDone=[5]))) == []
+
+
+# ---------------------------------------------------------------- quests far above the character wait for later
+# From the game (27-28.11): the route of a level 33 character took the next part of a chain, four levels above it, at
+# the NPC a quest was turned in to, planned its objectives once it was in the quest log, and wanted another one, six
+# levels above, from an NPC further on; the player had to ask for both to be left out. Here the character is level 10.
+def test_the_next_part_of_a_chain_far_above_the_character_has_no_stop_of_its_own():
+    s = snap([quest(1, "Northfold", status="READY TO TURN IN", turn_in="Captain (Teldrassil 60.0, 50.0)",
+                    next="[Badges] (level 14) from Captain (Teldrassil 60.0, 50.0)", nextId=11),
+              quest(2, "Highborne", status="READY TO TURN IN", turn_in="Scholar (Teldrassil 55.0, 50.0)",
+                    next="[Wand] (level 16) from Mage (Teldrassil 70.0, 50.0)", nextId=12),
+              quest(3, "Errand", status="READY TO TURN IN", turn_in="Clerk (Teldrassil 52.0, 50.0)",
+                    next="[Next Errand] (level 12) from Elder (Teldrassil 75.0, 50.0)", nextId=13)])
+    route = plan_route(s)
+    assert "Mage" not in titles(route) and "[Wand]: level 16, for later" in route["left_out"]
+    # taken from the NPC the quest before it is turned in to, it costs no way: it is in the quest log for later
+    captain = next(st for st in route["stops"] if st["title"] == "Captain")
+    assert captain["what"] == "turn in [Northfold], then pick up [Badges] (level 14, for later)"
+    assert [(t["kind"], t["quest"]) for t in captain["tasks"]] == [("turn_in", "Northfold"), ("pick_up", "Badges")]
+    # two levels above is the character's to do: its stop stays
+    elder = next(st for st in route["stops"] if st["title"] == "Elder")
+    assert elder["what"] == "pick up [Next Errand], which follows [Errand]"
+    assert ("For later: a quest more than 2 levels above the character (level 10) is not planned, and no stop is made "
+            "to pick one up") in route["text"]
+    # named by the model, it is on the route as before
+    for asked in (plan_route(s, new_quests=["Wand"]), plan_route(s, first=["[Wand]"])):
+        mage = next(st for st in asked["stops"] if st["title"] == "Mage")
+        assert mage["what"] == "pick up [Wand], which follows [Highborne]" and mage["note"] == "quest level 16"
+        assert not [x for x in asked["left_out"] if "[Wand]" in x]
+    assert next(st for st in plan_route(s, new_quests=["Badges"])["stops"]
+                if st["title"] == "Captain")["what"] == "turn in [Northfold], then pick up [Badges]"
+    # left out by the model, it is left out as asked
+    assert "[Wand]: left out as asked" in plan_route(s, skip=["Wand"])["left_out"]
+
+
+def test_a_quest_of_the_log_far_above_the_character_waits_for_later():
+    s = snap([quest(11, "Badges", level=14, turn_in="Captain (Teldrassil 60.0, 50.0)",
+                    where=["Badge: dropped by Ogre (level 14) — Teldrassil 70.0, 70.0"]),
+              quest(12, "Two Above", level=12, turn_in="Captain (Teldrassil 60.0, 50.0)",
+                    where=["Pelt: dropped by Wolf (level 11) — Teldrassil 40.0, 40.0"]),
+              quest(13, "Done Anyway", level=15, status="READY TO TURN IN", turn_in="Clerk (Teldrassil 52.0, 50.0)"),
+              quest(14, "The Deep", level=16, type="Dungeon", turn_in="Captain (Teldrassil 60.0, 50.0)",
+                    where=["Gem: dropped by Boss — inside The Deadmines (no place on a zone map)"])])
+    route = plan_route(s)
+    assert "Ogre" not in titles(route) and "[Badges]: level 14, for later" in route["left_out"]
+    # (nor is it turned in: it is not done)
+    assert [t["quest"] for st in route["stops"] for t in st["tasks"]].count("Badges") == 0
+    # two levels above, and a quest that is done (its turn-in is no danger), are on the route
+    assert {"Wolf", "Captain", "Clerk"} <= set(titles(route))
+    # a dungeon's quest is done in there, with a group, at the dungeon's level
+    assert any(x.startswith("[The Deep]: done inside The Deadmines") for x in route["left_out"])
+    # the player asks for it: the model names it
+    for kw in ({"first": ["Badges"]}, {"last": ["Badges"]}, {"new_quests": ["Badges"]}):
+        asked = plan_route(s, **kw)
+        assert "Ogre" in titles(asked) and not [x for x in asked["left_out"] if "[Badges]" in x], kw
+    # once the character has the level, it is theirs to do
+    s["player"]["level"] = 12
+    assert "Ogre" in titles(plan_route(s))
+
+
+def test_a_zone_is_not_gone_into_for_a_quest_for_later():
+    """What a quest for later wants does not keep a zone on the route: the update of a route planned on to Darkshore,
+    with nothing else to do there now, ends in the city."""
+    s = darnassus()
+    s["quests"].append(quest(20, "Den Mother", level=14, turn_in="Tharnariun (Darkshore 38.3, 43.0)",
+                             where=["Thistle Bear: kill Thistle Bear (level 13) — Darkshore 43.0, 60.0"]))
+    hops = [{"zone": "Darnassus"}, {"zone": "Darkshore"}]
+    route = plan_route(s, skip=["Flight to Auberdine"], along=[], then=hops)
+    assert "Thistle Bear" not in titles(route) and "Hippogryph or boat to Auberdine" not in titles(route)
+    assert "[Den Mother]: level 14, for later" in route["left_out"]
+    assert route["text"].split("\n")[0].endswith(", then Darnassus.")
+    assert "Darkshore: nothing to do there, so it is not a part of the route of its own" in route["text"]
+    # named first, it is on the route, and Darkshore with it
+    route = plan_route(s, skip=["Flight to Auberdine"], along=[], then=hops, first=["Den Mother"])
+    assert titles(route)[-3:] == ["Hippogryph or boat to Auberdine", "Thistle Bear", "Tharnariun"]
 
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import itertools
 import json
 import re
@@ -1051,6 +1052,86 @@ READ_ONLY_TOOLS = frozenset({"search_knowledge_base", "fetch_url", "addon_option
                              "quest_requirements", "dungeon_plan",
                              "map_notes", "pet_abilities", "way_to", "my_auctions", "search_auction_house",
                              "compare_sell_prices"})
+
+
+# ------------------------------------------------------------------------ list arguments written as text
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'')
+TEXT_MAX = 20000  # a list's text longer than this is not read as a list
+
+
+def _literal(text: str, opening: str):
+    """What a text that starts with ``opening`` ("[" or "{") writes, as JSON or as Python writes it; None when it is not
+    such a text."""
+    t = text.strip()
+    if not t.startswith(opening) or len(t) > TEXT_MAX:
+        return None
+    for parse in (json.loads, ast.literal_eval):
+        try:
+            return parse(t)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            continue
+    return None
+
+
+def _list_text(text: str) -> list | None:
+    """The elements of a list written as text: '["A", "B"]' (JSON), "['A', 'B']" (Python); of one cut off ('["A",
+    "B'), the elements that are whole. None when the text is no list (a title in brackets, "[Badges]", is none)."""
+    value = _literal(text, "[")
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    t = text.strip()
+    if value is None and t.startswith("[") and t[1:].lstrip()[:1] in ('"', "'") and len(t) <= TEXT_MAX:
+        whole = []
+        for m in _QUOTED.finditer(t):
+            double, single = m.group(1), m.group(2)
+            try:
+                whole.append(json.loads(f'"{double}"') if double is not None else ast.literal_eval(f"'{single}'"))
+            except (ValueError, SyntaxError):
+                whole.append(double if double is not None else single)
+        return whole or None
+    return None
+
+
+def as_list(value: Any) -> list:
+    """A list argument of a tool as a list. Some models write a list as its text: as JSON ('["A", "B"]': an OpenRouter
+    model's skip on 21.11, kept in a route's plan), as a Python list ("['A', 'B']"), even cut off; taken as one quest
+    title, that skip left out nothing. Text that is no list is a list of that one text, None and "" a list of
+    nothing; an element of a list that is a list's text is that list's elements."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        found = _list_text(value)
+        return found if found is not None else [value]
+    if isinstance(value, (list, tuple)):
+        out: list = []
+        for v in value:
+            found = _list_text(v) if isinstance(v, str) else None
+            out.extend(found if found is not None else [v])
+        return out
+    return [value]
+
+
+def _shaped(value: Any, schema: dict) -> Any:
+    """A value as the schema of the tool's argument has it: a list (as_list) where it says array, an object written as
+    text (JSON) where it says object, and so on inside them."""
+    kinds = schema.get("type") if isinstance(schema.get("type"), list) else [schema.get("type")]
+    if "array" in kinds and isinstance(value, (str, list, tuple)):
+        items = schema.get("items") if isinstance(schema.get("items"), dict) else {}
+        return [_shaped(v, items) for v in as_list(value)]
+    if "object" in kinds and isinstance(value, str):
+        found = _literal(value, "{")
+        value = found if isinstance(found, dict) else value
+    if "object" in kinds and isinstance(value, dict):
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        return {k: _shaped(v, props[k]) if isinstance(props.get(k), dict) else v for k, v in value.items()}
+    return value
+
+
+def list_args(name: str, args: Any) -> Any:
+    """The arguments of a call of the tool ``name``, with each of its lists a list (as_list), also the lists of the
+    objects in a list (a long route's parts, a route's zones). The arguments of a tool not in TOOLS stay as they are."""
+    schema = next((t["function"].get("parameters") for t in TOOLS if t.get("function", {}).get("name") == name), None)
+    return _shaped(args, schema) if isinstance(args, dict) and isinstance(schema, dict) else args
 
 
 def _exact_item(x: Any) -> dict | None:
