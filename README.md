@@ -90,6 +90,7 @@ A long route for the evening, or for the week: parts in order, each the quests o
 - The route is kept by the app for your character: it survives a `/reload`, a new conversation and a restart. **Long route 2/6 -> 29** on the strip above the text field shows where you are; **parts** shows the whole route again, and two clicks on its **x** end it.
 - "I don't want the Stonetalon part." "Skip to Menethil Harbor." "Add a part for the Deadmines at the end." The route changes, and the levels after it are counted again.
 - A quest that opens at a higher level waits for that level, and comes on the route when you have it.
+- Something else first ("take me to the trainer"): that route has the map for a while, and when it is done the part comes back with what is left of it. Quests you took on the way come on the part when its stops are done, and a part you finished while the app was closed goes on to the next one once the app runs again.
 - "Take me through Blackfathom Deeps on the way." A dungeon is a part of its own (with DungeonJournal): its quests are picked up on the way, its entrance is the last stop, done once you are inside with your group, and the creatures of a run in a group of five count towards the levels. The part after it turns the quests in; it goes on the map once you are out of the dungeon, not while you are still in there.
 
 </td>
@@ -289,7 +290,7 @@ The app finds Claude Code on `PATH`, in `~/.local/bin`, in npm/nvm installs and 
 |---|---|---|---|
 | Questie | **needed for quests and routes** | where quest creatures, objects and items are, with drop chances and where they stand together; quests to pick up near you and in any other zone; NPCs with a role, the services your class uses, flight masters | no routes, no "where do I get this", no quest suggestions |
 | TomTom | recommended | its arrow and waypoints for marks and routes | the game's own map pin, one at a time |
-| Leatrix Maps | recommended | where the zones are joined (border crossings, boats, zeppelins, the tram, portals) and where each dungeon is entered, with its levels | a route into another zone has only the few ways built in; the AI looks the others up |
+| Leatrix Maps | recommended (its folder is enough: the app reads its file even when it is disabled in the game) | where the zones are joined (border crossings, boats, zeppelins, the tram, portals) and where each dungeon is entered, with its levels | a route into another zone has only the few ways built in, and the AI gives the others as approximate; Settings and the route strip say so |
 | Auctionator | optional | prices from your last scan (open the auction house and run a full scan first; what that scan did not see counts as sold); **Search on the AH** and **Save as list** on the shopping list | no auction prices, no shopping list |
 | Pawn | optional | which items are upgrades for you, and which of a kind are the best for you | upgrades are judged from the item stats alone |
 | DungeonJournal | optional | every dungeon with its levels, its entrance and the way in, its quests (who gives each and where, the quests before it, what to bring) and its bosses, WoW Forever's own dungeons too | the quests of a dungeon come from Questie, and a long route has no dungeon part |
@@ -297,7 +298,7 @@ The app finds Claude Code on `PATH`, in `~/.local/bin`, in npm/nvm installs and 
 | ForeverMapNotes | optional | rare creatures with their spawn spots and drops, ore, herbs, chests and fishing pools (how many and where they are densest), town NPCs of any zone, library books, the level range of each zone | "where do I mine copper", "which rares are here" are looked up on the web |
 | Tamed | optional, for hunters | which abilities your pet's family can learn, the highest rank its level allows, and which beasts to tame for it, the easiest to reach first | pet abilities are answered from the web |
 
-**Settings** in the add-on's window lists these nine with a tick or a cross: whether each one is loaded right now.
+**Settings** in the add-on's window lists these nine with a tick or a cross: whether each one is loaded right now. For Leatrix Maps it says whether the app has its file, loaded in the game or not. Without the file, the app knows only a few ways between zones. Settings then say why, and a route that leaves your zone shows a warning on its strip. Putting the folder back is enough: the app reads it with your next question, without a restart.
 
 ForeverAI reads other add-ons and never changes their files. Their settings change only through a proposal you accept in the game.
 

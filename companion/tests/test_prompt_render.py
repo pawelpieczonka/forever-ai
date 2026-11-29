@@ -93,6 +93,38 @@ def test_a_message_of_the_add_on_names_the_language_and_quotes_nothing():
     assert "answer in Polish" not in plain[-1]["content"]  # the player's own message says its language itself
 
 
+def test_the_model_is_told_why_the_ways_between_zones_are_missing():
+    """Without Leatrix Maps the model got "the app knows no way" from way_to and plan_route for every crossing and
+    looked each one up on the web: the player waited 98 and 131 seconds for two answers. It is told once per
+    question why the ways are missing, what the player can do, and to give them as approximate meanwhile."""
+    from datetime import datetime
+    from foreverai.prompt import build_messages, render_ways
+
+    def ask(ways):
+        msgs = build_messages("jak dojde do Arathi?", {"player": {"level": 30}}, [], [], now=datetime(2026, 11, 29, 10, 0),
+                              kb_date=None, hotfix_date=None, ways=ways)
+        return msgs[0]["content"], msgs[-1]["content"]
+
+    system, user = ask({"source": "builtin", "count": 3, "file": "missing"})
+    head = "# Ways between zones: missing in the app now"
+    assert head in user and user.index(head) < user.index("# Current game state")
+    block = user[user.index(head):user.index("# Current game state")]
+    assert "there is no Leatrix_Maps folder in Interface/AddOns now. It knows only the 3 built in" in block
+    assert "because the Leatrix_Maps folder is missing, and that putting it back in Interface/AddOns is enough" in block
+    assert "(the add-on need not be enabled in the game; the app reads its folder with the next question)" in block
+    assert "as approximate" in block and "never search the web crossing by crossing" in block
+    # the same system prompt as with the ways known: providers keep their prompt cache all day
+    assert system == ask({"source": "leatrix", "count": 152, "file": "read"})[0] == ask(None)[0]
+    assert head not in ask({"source": "leatrix", "count": 152, "file": "read"})[1] and head not in ask(None)[1]
+    # a file the app cannot read, and the boats of another add-on without the roads
+    empty = render_ways({"source": "builtin", "count": 3, "file": "empty"})
+    assert "has no ways file the app can read" in empty and "it cannot read Leatrix Maps' ways file" in empty
+    assert "folder is missing" not in empty and "a current Leatrix Maps in Interface/AddOns brings them back" in empty
+    boats = render_ways({"source": "mapnotes", "count": 9, "file": "missing"})
+    assert "only the boats and zeppelins of ForeverMapNotes and the few built in (9 in all)" in boats
+    assert render_ways({}) == render_ways("?") == ""  # an app state that does not say: nothing is claimed
+
+
 def test_the_earlier_answers_go_along_whole():
     """From the game: the model saw four of its answers whole and 400 characters of each older one; what it had told
     the player before (which items it had recommended, what it had offered to do) was lost to it."""

@@ -642,3 +642,30 @@ def test_the_arrow_does_not_lead_out_of_the_zone_past_stops_left_behind(sim):
     go(sim, 40, 40)
     go(sim, 50, 50)
     assert done(sim) == "1,2,3" and text(sim.lua(now)) == "4. The gryphon" and sim.errors == []
+
+
+def test_the_player_says_the_npcs_of_a_stop_give_nothing_and_the_stops_of_those_quests_go(sim):
+    """The ! of a stop in the list of stops: two NPCs side by side under one stop, each giving a quest, and one of the
+    quests planned whole (picked up, its rats, its turn-in). The ! says every quest of the stop not taken yet, each with
+    who gives it; once noted, the stop and the stops only that quest needed are done with, and what is left stays."""
+    go(sim, 30, 30)
+    route(sim, '{ title = "1. Barkeep Daniels", x = 40, y = 40, tasks = { { kind = "pick_up", quest = "Dry Times", id = 116 } } }, '
+               '{ title = "2. Darcy", x = 40.1, y = 40.2, tasks = { { kind = "pick_up", quest = "A Free Lunch", id = 129 } } }, '
+               '{ title = "3. Rat", x = 55, y = 35, tasks = { { kind = "objective", quest = "A Free Lunch", id = 129, label = "Rat" } } }, '
+               '{ title = "4. Guard Parker", x = 50, y = 30, tasks = { { kind = "turn_in", quest = "A Free Lunch", id = 129 } } }, '
+               '{ title = "5. The cave mouth", x = 60, y = 60 }')
+    sim.click("list")
+    sim.run(1)
+    assert len([b for b in sim.clickables() if b == "!"]) == 1  # (the pick-ups' stop alone)
+    sim.click("!")
+    sim.run(0.5)
+    assert "Click ! again: Barkeep Daniels does not give [Dry Times]; Darcy does not give [A Free Lunch]" in sim.texts()
+    sim.run(5)
+    take(sim, 116, "Dry Times")  # he gave his: only Darcy's is left to say
+    sim.click("!")
+    sim.click("!")
+    sim.run(1)
+    assert sim.to_py(sim.lua("return ForeverAI.Map.Refused(129)"))["npc"] == "Darcy"
+    assert sim.lua("return ForeverAI.Map.Refused(116)") is None
+    assert done(sim) == "1,2,3" and sim.errors == []
+    assert text(sim.lua(LIST)).endswith("4 now: nil")  # the cave mouth is next

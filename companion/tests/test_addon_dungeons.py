@@ -187,6 +187,11 @@ def test_the_entrance_is_done_inside_and_the_next_part_waits_until_the_player_is
     assert py(sim, "return ForeverAI.Map.LongSection()") == {"id": "lr1", "part": 1, "inside": True}
     sim.run(5)
     assert questions(sim) == []
+    # what the player does in there (the quest log changes as the creatures die) asks for nothing either
+    sim._wow.fire(b"QUEST_LOG_UPDATE")
+    sim._wow.fire(b"ZONE_CHANGED_NEW_AREA")
+    sim.run(5)
+    assert questions(sim) == []
     # the card says where the player is
     sim.click("parts")
     sim.run(1)

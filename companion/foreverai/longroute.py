@@ -22,9 +22,10 @@ import re
 import time
 from typing import Any
 
-from . import config
+from . import characters, config
 from .progress import MIN_PACE_S, duration, level_xp, recent, table_scale
-from .route import refusal
+from .route import refusal, refusals
+from .tools import as_list
 
 FILE_NAME = "long_routes.json"
 MAX_PARTS = 12
@@ -69,10 +70,9 @@ def _clip(text: Any, n: int) -> str:
 
 
 def _titles(value: Any) -> list[str]:
-    if isinstance(value, str):
-        value = [value]
-    return [_clip(v.get("title") if isinstance(v, dict) else v, 80) for v in value or []
-            if _clip(v.get("title") if isinstance(v, dict) else v, 80)] if isinstance(value, list) else []
+    value = as_list(value) if isinstance(value, (str, list)) else []  # (also a list written as text: tools.as_list)
+    return [_clip(v.get("title") if isinstance(v, dict) else v, 80) for v in value
+            if _clip(v.get("title") if isinstance(v, dict) else v, 80)]
 
 
 # ------------------------------------------------------------------------ XP
@@ -312,6 +312,11 @@ def make_part(raw: dict, snapshot: dict, offered: dict, taken: set[str],
             problems.append(f"[{q['title']}] is left out of part \"{title}\": {refused}. quest_requirements says "
                             "what stands in its way; do not plan it again.")
             continue
+        before = None if q.get("inLog") else next((r for r in refusals(snapshot) if follows(q, r)), None)
+        if before:  # (the next part of a chain whose quest before it is not given, or one that needs it done)
+            problems.append(f"[{q['title']}] is left out of part \"{title}\": it follows [{before['title']}] "
+                            f"({refusal(snapshot, before)}); do not plan it again.")
+            continue
         # the next part of a chain that needs another quest done too: that one comes first, in this part or before
         missing = [n for n in q.get("needs") or [] if not any(norm(x) in taken | seen for x in re.findall(r"\[(.+?)\]", n))]
         if missing:
@@ -381,6 +386,62 @@ def turned_in_after(route: dict, i: int) -> int | None:
         if k > i and mine & {norm(q.get("title")) for q in part.get("quests") or []}:
             return k
     return None
+
+
+# ------------------------------------------------------------------------ quests an NPC does not give
+def follows(q: dict, r: dict) -> bool:
+    """Does quest ``q`` come only after quest ``r`` (a quest of the route, or a note of notOffered): the next part of
+    its chain (by number when both have one: the parts of a chain share a title), or a quest that needs it done?"""
+    title = norm(r.get("title"))
+    if isinstance(r.get("nextId"), int) and isinstance(q.get("id"), int):
+        if r["nextId"] == q["id"]:
+            return True
+    elif q.get("after") and norm(q["after"]) == title:
+        return True
+    return any(norm(x) == title for n in q.get("needs") or [] for x in re.findall(r"\[(.+?)\]", str(n)))
+
+
+def drop_refused(route: dict, snapshot: dict) -> list[str]:
+    """The quests of the parts still to do whose NPC does not give them (notOffered: the add-on saw his window without
+    them, or the player says so) leave the long route, and so do the quests that only follow them (the next part of
+    their chain, one that needs them done; a dungeon part's quest goes from the part that turns it in too): no part
+    planned later brings them back, and the levels the route leads to are counted without them. The route keeps them
+    in "refused" (for its text). Returns a line for each quest left out."""
+    notes = refusals(snapshot)
+    if not notes:
+        return []
+    in_log = {q.get("id") for q in log_quests(snapshot) if isinstance(q.get("id"), int)} | \
+        {norm(q.get("title")) for q in log_quests(snapshot)}
+    cur = int(route.get("current") or 0)
+    gone: list[dict] = []
+    out: list[str] = []
+    kept = route.setdefault("refused", [])
+    more = True
+    while more:
+        more = False
+        for k, part in enumerate(route.get("parts") or []):
+            if k < cur or part.get("done"):
+                continue
+            stay = []
+            for q in part.get("quests") or []:
+                taken = q.get("inLog") or q.get("id") in in_log or norm(q.get("title")) in in_log
+                why = None if taken else refusal(snapshot, q)
+                if not taken and not why:
+                    by = next((g for g in gone + notes if follows(q, g)), None)
+                    why = by and f"it follows [{by['title']}], which is left out"
+                if not why:
+                    stay.append(q)
+                    continue
+                gone.append(q)
+                more = True
+                out.append(f"[{q.get('title')}] (part {k + 1}, {part.get('title')}): {why}")
+                if not any(norm(x.get("title")) == norm(q.get("title")) for x in kept):
+                    kept.append({"title": str(q.get("title")), **({"id": q["id"]} if isinstance(q.get("id"), int) else {}),
+                                 "why": why})
+            part["quests"] = stay
+    if not kept:
+        route.pop("refused", None)
+    return out
 
 
 # ------------------------------------------------------------------------ the levels it leads to
@@ -470,6 +531,9 @@ def render(route: dict, snapshot: dict, est: dict | None = None, detail: bool = 
              + (f": {route['summary']}" if route.get("summary") else "") + "."]
     if route.get("skip"):
         lines.append("Left out of the whole route: " + ", ".join(f"[{t}]" for t in route["skip"]) + ".")
+    if route.get("refused"):
+        lines.append("Left out because their NPC does not give them (do not put them back, nor on a route by hand): "
+                     + "; ".join(f"[{r.get('title')}]: {r.get('why')}" for r in route["refused"]) + ".")
     for i, part in enumerate(route.get("parts") or []):
         e = est["parts"][i] if i < len(est["parts"]) else {}
         where = part["zone"] + (" then " + ", ".join(part["then"]) if part.get("then") else "")
@@ -482,7 +546,8 @@ def render(route: dict, snapshot: dict, est: dict | None = None, detail: bool = 
             lines.append(f"{i + 1}. {part['title']} ({where}): done.")
             continue
         state = ("" if i != cur else " [on the map now]" if route.get("mapped") == cur
-                 else " [the current part, not on the map: long_route go puts it there]")
+                 else " [the current part, waiting while another route is on the map: it comes back by itself once "
+                      "that route is done, or at once with long_route go]")
         hours = f", about {duration(e['hours'] * 3600)} of play" if e.get("hours") else ""
         if d:
             turn = (f"its quests are turned in in part {e['after'] + 1}" if e.get("after") is not None
@@ -591,6 +656,15 @@ def waiting(route: dict, i: int, snapshot: dict) -> list[str]:
 
 
 # ------------------------------------------------------------------------ the file
+def _newer(kept: Any, other: Any) -> Any:
+    """Of two long routes of one character, the one made last (a long route made anew replaces the one before)."""
+    if not isinstance(other, dict):
+        return kept
+    if not isinstance(kept, dict):
+        return other
+    return other if _num(other.get("made")) > _num(kept.get("made")) else kept
+
+
 class Store:
     """The long route of each character, in one file of the data folder (kept across restarts of the app)."""
 
@@ -606,16 +680,24 @@ class Store:
                 self._routes = {}
         return self._routes
 
+    def _of(self, char: str) -> dict:
+        """The routes, with the one this character had under another key of it (from before its realm went missing
+        from the key) under the key it has now (characters.fold); of two, the one made last."""
+        routes = self._all()
+        if characters.fold(routes, char or "", _newer):
+            self._save()
+        return routes
+
     def get(self, char: str) -> dict | None:
-        route = self._all().get(char or "")
+        route = self._of(char).get(char or "")
         return route if isinstance(route, dict) and isinstance(route.get("parts"), list) else None
 
     def put(self, char: str, route: dict) -> None:
-        self._all()[char or ""] = route
+        self._of(char)[char or ""] = route
         self._save()
 
     def drop(self, char: str) -> bool:
-        gone = self._all().pop(char or "", None) is not None
+        gone = self._of(char).pop(char or "", None) is not None
         if gone:
             self._save()
         return gone

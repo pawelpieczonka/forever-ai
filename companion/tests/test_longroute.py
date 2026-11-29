@@ -1,6 +1,7 @@
 """The long route (longroute.py and the long_route tool): a route to a level, kept by the app part after part."""
 
 import json
+import re
 
 import pytest
 
@@ -190,6 +191,58 @@ def test_the_long_route_of_each_character_is_kept_in_a_file(tmp_path, monkeypatc
     assert store.drop("Magik-Realm") and longroute.Store().get("Magik-Realm") is None and not store.drop("Magik-Realm")
 
 
+def test_the_long_route_follows_the_character_when_its_realm_goes_missing(tmp_path, monkeypatch):
+    """Since client 1.60.1 the game gives no realm name: the character comes as "Magik-" (characters.py)."""
+    monkeypatch.setenv("FOREVERAI_DATA", str(tmp_path))
+    path = tmp_path / "long_routes.json"
+    path.write_text(json.dumps({"Magik-Realm": {"id": "a1", "made": 100, "parts": []}}))
+    assert longroute.Store().get("Magik-")["id"] == "a1"
+    assert list(json.loads(path.read_text())) == ["Magik-"]
+    # a route under each key: the one made last (a new long route replaces the one before)
+    path.write_text(json.dumps({"Magik-": {"id": "new", "made": 200, "parts": []},
+                                "Magik-Realm": {"id": "old", "made": 100, "parts": []}}))
+    assert longroute.Store().get("Magik-Realm")["id"] == "new" and list(json.loads(path.read_text())) == ["Magik-Realm"]
+    # ended under the key it has now, it is gone under the old one too
+    path.write_text(json.dumps({"Magik-Realm": {"id": "a1", "made": 100, "parts": []}}))
+    assert longroute.Store().drop("Magik-") and json.loads(path.read_text()) == {}
+    # two characters of one name on two realms the app knows: each has their own, a key with no realm neither's
+    path.write_text(json.dumps({"Magik-Realm": {"id": "r1", "made": 1, "parts": []},
+                                "Magik-Other": {"id": "r2", "made": 2, "parts": []}}))
+    store = longroute.Store()
+    assert store.get("Magik-Realm")["id"] == "r1" and store.get("Magik-Other")["id"] == "r2" and store.get("Magik-") is None
+
+
+def test_a_part_plans_nothing_far_above_the_character_that_it_does_not_name():
+    """From the game (27-28.11): a part of a level 33 character's long route took the next part of a chain, four levels
+    above, from the NPC a quest of the part was turned in to, planned its objectives once it was in the quest log, and
+    wanted another one, six levels above, from an NPC further on. Here the character is level 25."""
+    from foreverai.route import plan_route
+    log = [{"id": 290, "title": "The Lost Ingots", "level": 26, "status": "READY TO TURN IN",
+            "turnIn": "Glorin Steelbrow (Wetlands 10.6, 60.6)",
+            "next": "[Blessed Arm] (level 29) from Glorin Steelbrow (Wetlands 10.6, 60.6)", "nextId": 291},
+           {"id": 292, "title": "Daily Delivery", "level": 25, "status": "READY TO TURN IN",
+            "turnIn": "Karl Boran (Wetlands 11.0, 58.0)",
+            "next": "[Far Errand] (level 31) from Harlo (Wetlands 30.0, 40.0)", "nextId": 293}]
+    snap = _snapshot(quests=log)
+    route = _route_of([{"title": "Menethil Harbor", "zone": "Wetlands", "quests": ["The Lost Ingots", "Daily Delivery"]}], snap)
+
+    def planned(s):
+        args = longroute.part_args(route, 0, s)
+        return plan_route(s, **{k: args[k] for k in ("new_quests", "skip", "first", "last", "then") if k in args})
+    res = planned(snap)
+    glorin = next(st for st in res["stops"] if st["title"] == "Glorin Steelbrow")
+    assert [(t["kind"], t["quest"]) for t in glorin["tasks"]] == [("turn_in", "The Lost Ingots"), ("pick_up", "Blessed Arm")]
+    assert glorin["what"].endswith("then pick up [Blessed Arm] (level 29, for later)")
+    assert "Harlo" not in [st["title"] for st in res["stops"]] and "[Far Errand]: level 31, for later" in res["left_out"]
+    # taken, it is in the quest log for later: the part plans nothing of it
+    later = _snapshot(routeDone=[290, 292], quests=[
+        {"id": 291, "title": "Blessed Arm", "level": 29, "status": "in progress", "objectives": "0/8 Fen Creeper slain [TO DO]",
+         "turnIn": "Glorin Steelbrow (Wetlands 10.6, 60.6)",
+         "whereToGet": ["Fen Creeper: kill Fen Creeper (level 28) — Wetlands 30.0, 50.0 (900 m, 12 spawn points in your zone)"]}])
+    res = planned(later)
+    assert res["stops"] == [] and "[Blessed Arm]: level 29, for later" in res["left_out"]
+
+
 # ------------------------------------------------------------------------ the tool, through the app
 @pytest.fixture
 def env(tmp_path, monkeypatch):
@@ -254,6 +307,30 @@ def _built(env):
     svc.game_call = _game(asked)
     d = _ask(svc, addons, 1, "Make me a route from 25 to 27", _snapshot())
     return svc, addons, tmp, d, results, asked
+
+
+def test_parts_written_as_text_are_the_parts(env):
+    """A model that writes the parts, or a part's quests, as JSON text (tools.as_list): the parts are added, and the
+    route's skip is a list of titles, not one title."""
+    from test_service import _ctx
+    store, addons, tmp = env
+    svc = Service(store, None, addons, client_factory=FakeClient, lookahead=4)
+    svc.game_call = _game([])
+    ctx = _ctx(svc, addons, _snapshot())
+    ctx.conv, svc._char = "c", "Magik-"
+    text, err = svc.run_tool(ctx, "zone_quests", {"zone": "Wetlands", "up_to_level": 27})
+    text, err = svc.run_tool(ctx, "long_route", {"op": "new", "goal_level": 27, "title": "Level 25 to 27",
+                                                 "skip": '["The Lost Ingots", "Daily Delivery"]'})
+    assert not err, text
+    text, err = svc.run_tool(ctx, "long_route", {"op": "add", "parts": json.dumps([
+        {"title": "Menethil Harbor", "zone": "Wetlands", "quests": '["Claws from the Deep", "Young Crocolisk Skins"]'},
+        {"title": "Dun Modr", "zone": "Wetlands", "quests": "['The Dark Iron War']"}])})
+    assert not err, text
+    kept = svc.long_routes.get("Magik-")
+    assert kept["skip"] == ["The Lost Ingots", "Daily Delivery"]
+    assert [[q["title"] for q in part["quests"]] for part in kept["parts"]] == [
+        ["Claws from the Deep", "Young Crocolisk Skins"], ["The Dark Iron War"]]
+    assert "Part 1 on the map now:" in text
 
 
 def test_a_long_route_is_built_in_steps_and_its_first_part_goes_on_the_map(env):
@@ -403,7 +480,8 @@ def test_a_new_conversation_follows_the_part_on_the_map(env):
 
 def test_another_route_in_between_does_not_finish_the_part_of_the_long_route(env):
     """The player asks for something else on the way (the way to a trainer): that route takes the map, and when it is
-    done the long route's part is not done with it. The long route waits, and goes on when the AI puts it back."""
+    done the long route's part is not done with it. The part comes back on the map by itself, with what is left of it
+    (0.10.0 waited for the AI to put it back, and the long route stood still)."""
     svc, addons, tmp, *_ = _built(env)
     from test_service import _ctx
     ctx = _ctx(svc, addons, _snapshot(marks=["1. Captain Stoutfist — Wetlands 10.5, 60.2 (40 m)"]))
@@ -411,30 +489,83 @@ def test_another_route_in_between_does_not_finish_the_part_of_the_long_route(env
     svc._char = "Magik-Realm"
     text, err = svc.run_tool(ctx, "plan_route", {"extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}],
                                                 "skip": ["Claws from the Deep", "Young Crocolisk Skins"]})
-    assert not err and "The long route's part 1 (Menethil Harbor) is off the map now" in text, text
+    assert not err and ("The long route's part 1 (Menethil Harbor) waits while this route is on the map; it is not "
+                        "done with it. Once the player is through this route, part 1 comes back on the map by itself") in text, text
     kept = svc.long_routes.get("Magik-Realm")
     assert kept["mapped"] is None and kept["current"] == 0
     assert ctx.long_route["offMap"] is True and "card" not in ctx.long_route_payload()["longRoute"]
-    assert "[the current part, not on the map: long_route go puts it there]" in svc.run_tool(ctx, "long_route", {"op": "show"})[0]
+    assert ("[the current part, waiting while another route is on the map: it comes back by itself once that route is "
+            "done, or at once with long_route go]") in svc.run_tool(ctx, "long_route", {"op": "show"})[0]
     # parts added meanwhile leave the map as it is
     ctx2 = _ctx(svc, addons, _snapshot())
     ctx2.conv = "c"
     text, err = svc.run_tool(ctx2, "long_route", {"op": "add", "parts": [
         {"title": "Crushing", "zone": "Wetlands", "quests": ["Crushing the Crown"]}]})
     assert not err and not ctx2.marks and "Part 1 on the map now" not in text
-    # the trainer's route is done: nothing of the long route moves on
-    svc._plans()["c"] = {"extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}]}
+    # the trainer's route is done: the part is on the map again, not done, with its quests still to pick up
+    assert svc._plans()["c"]["extra"][0]["title"] == "Trainer"  # (the route the update plans again: the trainer's)
     d = _ask(svc, addons, 5, "[Quest log changed] the trainer is done. Update the route on the map.",
              _snapshot(marks=["1. Trainer — Wetlands 11.0, 59.0 (done)"]), auto=True, news="Updating the route", fast=True)
-    assert "Long route" not in str(d.get("text"))
+    assert d["text"] == "Long route: part 1 of 3, Menethil Harbor, on the map again.", d
+    assert {t.get("quest") for m in d["marks"] for t in m.get("tasks") or []} == {"Claws from the Deep",
+                                                                                  "Young Crocolisk Skins"}
+    assert d["routePlanned"] is True and d["longRoute"]["current"] == 1 and "offMap" not in d["longRoute"]
     kept = svc.long_routes.get("Magik-Realm")
-    assert kept["current"] == 0 and not kept["parts"][0].get("done")
-    # put back: the part is on the map again
-    ctx3 = _ctx(svc, addons, _snapshot())
-    ctx3.conv = "c"
-    text, err = svc.run_tool(ctx3, "long_route", {"op": "go", "part": 1})
-    assert not err and "Part 1 on the map now" in text and ctx3.marks
-    assert svc.long_routes.get("Magik-Realm")["mapped"] == 0 and "offMap" not in ctx3.long_route
+    assert kept["current"] == 0 and kept["mapped"] == 0 and not kept["parts"][0].get("done")
+    # its stops done, the long route goes on as ever
+    d = _ask(svc, addons, 7, UPDATE, _done_snapshot(301, 302), auto=True, news="Next part of the long route", fast=True)
+    assert d["text"] == "Long route: part 2 of 3, Dun Modr."
+    assert svc.long_routes.get("Magik-Realm")["parts"][0]["done"] is True
+
+
+def test_a_route_of_the_models_own_that_does_the_part_goes_on_to_the_next_part(env):
+    """The AI planned the part again by itself, with more on it (the quests of a dungeon to pick up first): the part
+    left the map, and when that route was done the long route stood still (0.10.0). Done with the part's quests, that
+    route hands over to the next part."""
+    svc, addons, tmp, *_ = _built(env)
+    from test_service import _ctx
+    ctx = _ctx(svc, addons, _snapshot(marks=["1. Captain Stoutfist — Wetlands 10.5, 60.2 (40 m)"]))
+    ctx.conv = "c"
+    svc._char = "Magik-Realm"
+    text, err = svc.run_tool(ctx, "plan_route", {"new_quests": ["Claws from the Deep", "Young Crocolisk Skins"],
+                                                "extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}]})
+    assert not err and "part 1 comes back on the map by itself" in text, text
+    assert svc._plans()["c"]["new_quests"] == ["Claws from the Deep", "Young Crocolisk Skins"]
+    # the route is done, the part's quests with it: part 1 is done, and part 2 goes on the map
+    d = _ask(svc, addons, 5, UPDATE, _done_snapshot(301, 302, marks=["1. Trainer — Wetlands 11.0, 59.0 (done)",
+                                                                     "2. Captain Stoutfist — Wetlands 10.5, 60.2 (done)"]),
+             auto=True, news="Next part of the long route", fast=True)
+    assert d["text"] == "Long route: part 2 of 2, Dun Modr.", d
+    assert {t.get("quest") for m in d["marks"] for t in m.get("tasks") or []} == {"The Dark Iron War", "Fall of Dun Modr"}
+    kept = svc.long_routes.get("Magik-Realm")
+    assert kept["current"] == 1 and kept["mapped"] == 1 and kept["parts"][0]["done"] is True
+    # in a new conversation too, which has no plan of its own: the part on the map is planned from the long route
+    d = _ask(svc, addons, 7, UPDATE.replace("part 1", "part 2"),
+             _done_snapshot(301, 302, 311, 312, marks=["1. Longbraid the Grim — Wetlands 49.8, 18.3 (done)"]),
+             auto=True, news="Next part of the long route", fast=True, conv="other")
+    assert d["text"] == "Long route finished: Level 25 to 27."
+
+
+def test_a_route_in_between_in_another_conversation_gives_the_part_back_too(env):
+    """The player started a new conversation while a route of something else was on the map: when that route is done,
+    the part comes back on the map there too, though that conversation has no plan of its own."""
+    svc, addons, tmp, *_ = _built(env)
+    from test_service import _ctx
+    ctx = _ctx(svc, addons, _snapshot(marks=["1. Captain Stoutfist — Wetlands 10.5, 60.2 (40 m)"]))
+    ctx.conv = "c"
+    svc._char = "Magik-Realm"
+    text, err = svc.run_tool(ctx, "plan_route", {"extra": [{"title": "Trainer", "zone": "Wetlands", "x": 11, "y": 59}],
+                                                "skip": ["Claws from the Deep", "Young Crocolisk Skins"]})
+    assert not err and svc.long_routes.get("Magik-Realm")["mapped"] is None
+    # stops still to do on the map: the route in between is not done, and nothing of the long route is planned
+    d = _ask(svc, addons, 5, "[Quest log changed] level 25. Update the route on the map.",
+             _snapshot(marks=["1. Trainer — Wetlands 11.0, 59.0 (300 m)"]), auto=True, news="Updating the route",
+             fast=True, conv="new")
+    assert "Long route" not in str(d.get("text")) and svc.long_routes.get("Magik-Realm")["mapped"] is None
+    d = _ask(svc, addons, 7, UPDATE, _snapshot(marks=["1. Trainer — Wetlands 11.0, 59.0 (done)"]), auto=True,
+             news="Next part of the long route", fast=True, conv="new")
+    assert d["text"] == "Long route: part 1 of 2, Menethil Harbor, on the map again.", d
+    assert svc.long_routes.get("Magik-Realm")["mapped"] == 0
 
 
 def test_the_tool_schema_has_properties_for_every_object():
@@ -455,3 +586,71 @@ def test_the_tool_schema_has_properties_for_every_object():
     walk(spec["parameters"], "long_route")
     assert bad == []
     assert spec["parameters"]["properties"]["op"]["enum"] == ["new", "add", "change", "remove", "go", "show", "end"]
+
+
+# ------------------------------------------------------------------------ quests an NPC does not give
+def test_a_quest_its_npc_does_not_give_leaves_the_parts_with_the_quests_that_follow_it():
+    """What only that quest led to goes with it: the next part of its chain, a quest that needs it done, and a dungeon
+    part's quest from the part that turns it in. A part already done, and a quest the quest log has, stay as they are."""
+    dun_modr = dict(DUN_MODR[1], nextId=330)
+    after = {"id": 330, "title": "The Dark Iron Spy", "level": 28, "xp": 2300, "giver": "Longbraid the Grim",
+             "where": "Wetlands 49.9, 18.5", "after": "Fall of Dun Modr"}
+    needs = dict(DUN_MODR[2], needs=["[Fall of Dun Modr] (Longbraid the Grim)"])
+    route = {"id": "r1", "goal": 28, "title": "Level 25 to 28", "current": 1, "mapped": 1, "parts": [
+        {"title": "Menethil Harbor", "zone": "Wetlands", "quests": [dict(DUN_MODR[1])], "done": True},
+        {"title": "Dun Modr", "zone": "Wetlands", "quests": [dict(DUN_MODR[0]), dun_modr, needs]},
+        {"title": "Dun Modr again", "zone": "Wetlands", "quests": [after, dict(DUN_MODR[1]), dict(MENETHIL[0])]}]}
+    snap = _snapshot(notOffered=[{"id": 312, "title": "Fall of Dun Modr", "npc": "Longbraid the Grim", "level": 25,
+                                  "by": "player"}])
+    before = longroute.estimate(route, snap)
+    gone = longroute.drop_refused(route, snap)
+    said = "the player says Longbraid the Grim does not give it (noted at level 25)"
+    assert gone == [f"[Fall of Dun Modr] (part 2, Dun Modr): {said}",
+                    "[Crushing the Crown] (part 2, Dun Modr): it follows [Fall of Dun Modr], which is left out",
+                    "[The Dark Iron Spy] (part 3, Dun Modr again): it follows [Fall of Dun Modr], which is left out",
+                    f"[Fall of Dun Modr] (part 3, Dun Modr again): {said}"]
+    assert [[q["title"] for q in p["quests"]] for p in route["parts"]] == [
+        ["Fall of Dun Modr"], ["The Dark Iron War"], ["Claws from the Deep"]]
+    assert route["refused"] == [{"title": "Fall of Dun Modr", "id": 312, "why": said},
+                                {"title": "Crushing the Crown", "id": 313, "why": "it follows [Fall of Dun Modr], which is left out"},
+                                {"title": "The Dark Iron Spy", "id": 330, "why": "it follows [Fall of Dun Modr], which is left out"}]
+    # the levels it leads to are counted without them, and the model is told why they are gone
+    est = longroute.estimate(route, snap)
+    assert [p.get("left") for p in est["parts"]] == [None, 1, 1] and est["end"] < before["end"]
+    assert "Left out because their NPC does not give them (do not put them back, nor on a route by hand): " \
+           f"[Fall of Dun Modr]: {said}; [Crushing the Crown]: it follows" in longroute.render(route, snap)
+    # nothing more to drop, nothing noted, or the quest in the log after all (its NPC gave it): nothing changes
+    assert longroute.drop_refused(route, snap) == []
+    assert longroute.drop_refused(route, _snapshot()) == []
+    again = {"current": 0, "parts": [{"title": "Dun Modr", "zone": "Wetlands", "quests": [dict(DUN_MODR[1], inLog=True)]},
+                                     {"title": "B", "zone": "Wetlands", "quests": [dict(DUN_MODR[1])]}]}
+    assert longroute.drop_refused(again, dict(snap, quests=[{"id": 312, "title": "Fall of Dun Modr"}])) == []
+    assert "refused" not in again and len(again["parts"][1]["quests"]) == 1
+
+
+def test_the_next_part_does_not_bring_back_a_quest_its_npc_does_not_give_not_even_after_a_level_up(env):
+    """The player's own case, 26.11, 14:33: part 4 of the long route was done, and the next part put Harlo Barnaby
+    back on the map ("Route updated: + ... Harlo Barnaby ..."), though they had said he does not give the quest. Here
+    the add-on noted it (his window lacked it): the quest leaves the long route, the next part goes on the map
+    without it, and when that note goes at a level up (the add-on tries the quest again then) no update puts it back."""
+    svc, addons, tmp, *_ = _built(env)
+    note = {"id": 312, "title": "Fall of Dun Modr", "npc": "Longbraid the Grim", "level": 25}
+    d = _ask(svc, addons, 5, UPDATE, dict(_done_snapshot(301, 302), notOffered=[note]),
+             auto=True, news="Next part of the long route", fast=True)
+    assert d["text"] == "Long route: part 2 of 2, Dun Modr."
+    assert {t.get("quest") for m in d["marks"] for t in m.get("tasks") or []} == {"The Dark Iron War"}
+    assert d["longRoute"]["parts"][1]["quests"] == 1  # (the window's part list counts it no more)
+    kept = svc.long_routes.get(svc._char)
+    assert [q["title"] for q in kept["parts"][1]["quests"]] == ["The Dark Iron War"]
+    assert kept["refused"] == [{"title": "Fall of Dun Modr", "id": 312, "why": "Longbraid the Grim did not offer it "
+                                                                            "when the player talked to him (at level 25)"}]
+    assert "Fall of Dun Modr" not in json.dumps(json.loads((tmp / "data" / "long_routes.json").read_text())
+                                                 [svc._char]["parts"])
+    # level 26: the add-on's note of his window is gone; the route is updated, and the quest stays off it
+    marks = [f"{n}. {re.sub(r'^[0-9]+[.)] *', '', m['title'])} — Wetlands {m['x']}, {m['y']} (300 m)"
+             for n, m in enumerate(d["marks"], 1)]
+    d = _ask(svc, addons, 7, "[Quest log changed] the player went up a level. Update the route on the map.",
+             _snapshot(player=dict(PLAYER, level=26), routeDone=[301, 302], marks=marks),
+             auto=True, news="Updating the route", fast=True)
+    assert "Fall of Dun Modr" not in json.dumps(d.get("marks") or []), d
+    assert [q["title"] for q in svc.long_routes.get(svc._char)["parts"][1]["quests"]] == ["The Dark Iron War"]

@@ -521,6 +521,25 @@ class Journey:
         self.refused.add(qid)
         self.sim.lua(f"TEST_refuse[{qid}] = true")
 
+    def report(self, who: str) -> None:
+        """The player says the NPC of a stop does not give its quests: the ! of its row in the list of stops, clicked
+        twice (an NPC with nothing to give opens no window, so the add-on cannot see it)."""
+        if "list" in self.sim.clickables():
+            self.sim.click("list")
+            self.sim.run(1)
+        nth = self.sim.lua(f"""local k = 0
+          for _, s in ipairs(ForeverAI.Map.List()) do
+            if s.report then
+              k = k + 1
+              if s.title:find({_lua(who)}, 1, true) == 1 then return k end
+            end
+          end""")
+        assert nth, f"no stop of {who} with a quest to say he does not give"
+        self.sim.click("!", nth=int(nth))
+        self.sim.click("!", nth=int(nth))
+        self.note(f"said that {who} does not give the quests of his stop")
+        self.sim.run(2)
+
     def take(self, qid: int) -> None:
         self.log[qid] = [False] * len(self.world.objectives(qid))
         self.note(f"took [{self.world.quests[qid]['title']}]")
@@ -646,7 +665,8 @@ class Journey:
         assert not err, text_out
         self.plan_text = text_out
         self.sim.deliver({"kind": "answer", "final": True, "msgId": msg["msgId"], "text": "The route is on the map.",
-                          "marks": ctx.marks, "marksReplace": True, "track": ctx.track, "routePlanned": True})
+                          "marks": ctx.marks, "marksReplace": True, "track": ctx.track, "routePlanned": True,
+                          **ctx.long_route_payload()})  # (a long route whose part this route takes off the map)
         self.sim.run(4)
         self.note("route: " + ", ".join(self.titles()))
         self.check("after planning")
@@ -678,6 +698,36 @@ class Journey:
         self.sim.run(4)
         self.note("long route: " + ", ".join(self.titles()))
         self.check("after planning")
+        return self.titles()
+
+    def ai_answer(self, calls: list[tuple[str, dict]], text: str) -> list[str]:
+        """The player says something, and the AI calls ``calls`` in one answer (scripted: what a model would call); the
+        add-on gets what the app sends with it (marks only when a call made some)."""
+        from foreverai.service import TurnContext
+        self.sim.ask(text)
+        msg = None
+        for _ in range(60):
+            self.sim.run(0.5)
+            msg = next(iter(self._questions()), None)
+            if msg:
+                break
+        assert msg, "the add-on sent no question"
+        ctx = TurnContext(msg, _Writer(), msg.get("snapshot") or {}, threading.Event(), [])
+        ctx.conv = str(msg.get("conv") or "default")
+        self.svc._char = str(msg.get("char") or self.svc._char)
+        self.tool_texts = []
+        for name, args in calls:
+            out, err = self.svc.run_tool(ctx, name, dict(args))
+            assert not err, out
+            self.tool_texts.append(out)
+        self.sim.deliver({"kind": "answer", "final": True, "msgId": msg["msgId"], "text": "Done.",
+                          **({"marks": ctx.marks, "marksReplace": True, "track": ctx.track, "routePlanned": True}
+                             if ctx.marks else {}),
+                          **({"route": ctx.route_edit} if ctx.route_edit else {}), **ctx.long_route_payload(),
+                          **({"notOffered": ctx.not_offered} if ctx.not_offered else {})})
+        self.sim.run(4)
+        self.note(f"said: {text}; route: " + ", ".join(self.titles()))
+        self.check("after the answer")
         return self.titles()
 
     def pump(self, seconds: float = 8.0) -> None:

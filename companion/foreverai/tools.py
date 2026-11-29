@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import itertools
 import json
 import re
@@ -154,7 +155,9 @@ TOOLS.append({
                        "take stops off, put them in another order, clear it, or stop watching for a creature (the "
                        "tracked section). Name a stop by its title or by its number in the marks section. Put "
                        "everything into one call. The player sees the change on the map and in the add-on's window at "
-                       "once. To add a stop, call mark_on_map with add=true; for a whole new route, plan_route.",
+                       "once. To add a stop, call mark_on_map with add=true; for a whole new route, plan_route. A stop "
+                       "whose NPC does not give its quest is quest_not_offered's: it takes the quest's stops off and "
+                       "keeps it off the routes after this one.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -372,6 +375,33 @@ TOOLS.append({
                 "quest": {"type": "string", "description": "The quest's title, in English as the game names it"},
                 "id": {"type": "integer", "description": "The quest's number when the data gives it (the parts of a "
                                                          "chain share a title)"},
+            },
+            "required": ["quest"],
+        },
+    },
+})
+
+
+TOOLS.append({
+    "type": "function",
+    "function": {
+        "name": "quest_not_offered",
+        "description": "Note what the player says of a quest they cannot get from its NPC: he does not give it (no ! "
+                       "over him, nothing in his window, a right-click opens nothing). It is kept for the character as "
+                       "the player's own word, in the notOffered section: plan_route, long_route, zone_quests and every "
+                       "update of the route leave the quest out from now on, also after a level up; its stops on the "
+                       "map are done with, and the long route drops it with the quests that only follow it. Call it "
+                       "whenever the player says an NPC does not give a quest (not save_memory, and not only edit_route "
+                       "remove: that takes the stop off one route, and the next plan brings it back). With clear=true "
+                       "the note is taken back: the player says he gives it after all, or wants it tried again.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "quest": {"type": "string", "description": "The quest's title, in English as the game names it"},
+                "id": {"type": "integer", "description": "The quest's number when the data gives it (the parts of a "
+                                                         "chain share a title)"},
+                "npc": {"type": "string", "description": "Who does not give it; by default its giver in the game data"},
+                "clear": {"type": "boolean", "description": "true: take the note back"},
             },
             "required": ["quest"],
         },
@@ -776,7 +806,14 @@ def format_quest_requirements(title: str, res: dict | None) -> str:
         if q.get("questie") and not state:
             out.append(f"- Questie's own check: {q['questie']}.")
         refused = q.get("notOffered")
-        if isinstance(refused, dict):
+        if isinstance(refused, dict) and refused.get("by") == "player":
+            at = f" (noted at level {refused['level']})" if refused.get("level") else ""
+            out.append(f"- The player says {refused.get('npc') or 'its NPC'} does not give it{at}"
+                       + (", although the game data says the character can take it: this server does not give it to "
+                          "this character (WoW Forever differs here, or it needs something the data does not know). "
+                          "Routes leave it out until he offers it after all or the player takes it back "
+                          "(quest_not_offered clear)" if not reasons and not open_before and not state else "") + ".")
+        elif isinstance(refused, dict):
             at = f" at level {refused['level']}" if refused.get("level") else ""
             out.append(f"- {refused.get('npc') or 'Its NPC'} did not offer it when the player talked to him{at}"
                        + (", although the game data says the character can take it: this server does not give it to "
@@ -1051,6 +1088,86 @@ READ_ONLY_TOOLS = frozenset({"search_knowledge_base", "fetch_url", "addon_option
                              "quest_requirements", "dungeon_plan",
                              "map_notes", "pet_abilities", "way_to", "my_auctions", "search_auction_house",
                              "compare_sell_prices"})
+
+
+# ------------------------------------------------------------------------ list arguments written as text
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'')
+TEXT_MAX = 20000  # a list's text longer than this is not read as a list
+
+
+def _literal(text: str, opening: str):
+    """What a text that starts with ``opening`` ("[" or "{") writes, as JSON or as Python writes it; None when it is not
+    such a text."""
+    t = text.strip()
+    if not t.startswith(opening) or len(t) > TEXT_MAX:
+        return None
+    for parse in (json.loads, ast.literal_eval):
+        try:
+            return parse(t)
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            continue
+    return None
+
+
+def _list_text(text: str) -> list | None:
+    """The elements of a list written as text: '["A", "B"]' (JSON), "['A', 'B']" (Python); of one cut off ('["A",
+    "B'), the elements that are whole. None when the text is no list (a title in brackets, "[Badges]", is none)."""
+    value = _literal(text, "[")
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    t = text.strip()
+    if value is None and t.startswith("[") and t[1:].lstrip()[:1] in ('"', "'") and len(t) <= TEXT_MAX:
+        whole = []
+        for m in _QUOTED.finditer(t):
+            double, single = m.group(1), m.group(2)
+            try:
+                whole.append(json.loads(f'"{double}"') if double is not None else ast.literal_eval(f"'{single}'"))
+            except (ValueError, SyntaxError):
+                whole.append(double if double is not None else single)
+        return whole or None
+    return None
+
+
+def as_list(value: Any) -> list:
+    """A list argument of a tool as a list. Some models write a list as its text: as JSON ('["A", "B"]': an OpenRouter
+    model's skip on 21.11, kept in a route's plan), as a Python list ("['A', 'B']"), even cut off; taken as one quest
+    title, that skip left out nothing. Text that is no list is a list of that one text, None and "" a list of
+    nothing; an element of a list that is a list's text is that list's elements."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        found = _list_text(value)
+        return found if found is not None else [value]
+    if isinstance(value, (list, tuple)):
+        out: list = []
+        for v in value:
+            found = _list_text(v) if isinstance(v, str) else None
+            out.extend(found if found is not None else [v])
+        return out
+    return [value]
+
+
+def _shaped(value: Any, schema: dict) -> Any:
+    """A value as the schema of the tool's argument has it: a list (as_list) where it says array, an object written as
+    text (JSON) where it says object, and so on inside them."""
+    kinds = schema.get("type") if isinstance(schema.get("type"), list) else [schema.get("type")]
+    if "array" in kinds and isinstance(value, (str, list, tuple)):
+        items = schema.get("items") if isinstance(schema.get("items"), dict) else {}
+        return [_shaped(v, items) for v in as_list(value)]
+    if "object" in kinds and isinstance(value, str):
+        found = _literal(value, "{")
+        value = found if isinstance(found, dict) else value
+    if "object" in kinds and isinstance(value, dict):
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        return {k: _shaped(v, props[k]) if isinstance(props.get(k), dict) else v for k, v in value.items()}
+    return value
+
+
+def list_args(name: str, args: Any) -> Any:
+    """The arguments of a call of the tool ``name``, with each of its lists a list (as_list), also the lists of the
+    objects in a list (a long route's parts, a route's zones). The arguments of a tool not in TOOLS stay as they are."""
+    schema = next((t["function"].get("parameters") for t in TOOLS if t.get("function", {}).get("name") == name), None)
+    return _shaped(args, schema) if isinstance(args, dict) and isinstance(schema, dict) else args
 
 
 def _exact_item(x: Any) -> dict | None:

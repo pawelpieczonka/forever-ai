@@ -229,6 +229,65 @@ def test_without_the_map_add_on_the_few_built_in_ways_serve():
     assert w.route("Westfall", (50, 50), "Redridge Mountains") is None  # the model is asked for the way then
 
 
+def test_the_ways_file_is_read_again_when_it_comes_back_changes_or_goes(tmp_path, monkeypatch):
+    """The player swapped Leatrix Maps for another map add-on: from the next start of the app it knew only the few
+    built-in ways, and putting the folder back did nothing until the app was restarted. The file is looked at with
+    every question now: read again when it appears, changes or goes, and not read again while it stays as it was."""
+    addons = tmp_path / "AddOns"
+    path = addons / "Leatrix_Maps" / "Leatrix_Maps_Icons.lua"
+    reads = []
+    monkeypatch.setattr(ways, "use_icons", lambda p, use=ways.use_icons: reads.append(p) or use(p))
+
+    def westfall_to_elwynn():
+        return ways.world_for({"player": {"faction": "Alliance", "level": 18}}).route("Westfall", (56.0, 47.0), "Elwynn Forest")
+
+    try:
+        watch = ways.IconsFile(addons)
+        assert watch.check() == "only the few built in (Leatrix Maps is not installed)"
+        assert (watch.state, ways.known()) == ("missing", {"source": "builtin", "count": 3})
+        assert westfall_to_elwynn() is None
+        assert watch.check() is None and len(reads) == 1  # nothing changed: a look, no reading
+
+        path.parent.mkdir(parents=True)
+        path.write_text(ICONS, encoding="utf-8")  # the folder is back, the app still running
+        assert watch.check() == "Leatrix Maps' file is back: 25 crossings and rides from Leatrix Maps"
+        assert (watch.state, ways.known()) == ("read", {"source": "leatrix", "count": 25})
+        assert steps(westfall_to_elwynn()) == [("Westfall", "To Elwynn Forest", "Elwynn Forest")]
+        assert watch.check() is None and watch.check() is None and len(reads) == 2
+
+        # an update of the add-on: the file is replaced with another of the same size (another file, another time)
+        replaced = path.with_name("new.lua")
+        replaced.write_text(ICONS.replace('"Arrow", 62.0, 17.9', '"Arrow", 62.0, 18.9'), encoding="utf-8")
+        replaced.replace(path)
+        assert watch.check() == "Leatrix Maps' file changed: 25 crossings and rides from Leatrix Maps"
+        assert westfall_to_elwynn()[1][0]["via"] == (62.0, 18.9)  # the links of the old file are not kept
+
+        path.write_text("-- a file of another version, with nothing the app can read\n", encoding="utf-8")
+        assert watch.check() == ("Leatrix Maps' file changed: only the few built in (no way could be read from Leatrix "
+                                 "Maps' file)")
+        assert (watch.state, ways.known()) == ("empty", {"source": "builtin", "count": 3})
+
+        path.unlink()
+        assert watch.check() == "Leatrix Maps' file is gone: only the few built in (Leatrix Maps is not installed)"
+        assert (watch.state, ways.known()) == ("missing", {"source": "builtin", "count": 3})
+        assert westfall_to_elwynn() is None and ways.dungeons(level=20) == []
+    finally:
+        ways.use_icons(None)
+
+
+def test_the_boats_of_another_add_on_are_not_the_ways_between_zones():
+    """ForeverMapNotes gives the boats and zeppelins, no road across a border: the app still says that the ways
+    between zones are missing, and how many it has."""
+    ways.use_icons(None)
+    ways.use_transports({"A": [{"kind": "boat", "a": ("Wetlands", (4.5, 56.7), "Menethil Harbor"),
+                                "b": ("Darkshore", (32.3, 44.1), "Auberdine")}], "H": []})
+    try:
+        assert ways.known() == {"source": "mapnotes", "count": 4}
+    finally:
+        ways.use_transports(None)
+    assert ways.known() == {"source": "builtin", "count": 3}
+
+
 REAL = Path("E:/wow forever/World of Warcraft/_forever_/Interface/AddOns/Leatrix_Maps/Leatrix_Maps_Icons.lua")
 
 

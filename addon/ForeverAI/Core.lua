@@ -1,7 +1,7 @@
 -- ForeverAI: core (namespace, saved variables, events, conversations, requests)
 local ADDON, ns = ...
 ForeverAI = ns
-ns.version = "0.10.0"
+ns.version = "0.10.1"
 
 BINDING_HEADER_FOREVERAI = "ForeverAI"
 BINDING_NAME_FOREVERAI_TOGGLE = "Show/hide ForeverAI"
@@ -672,4 +672,6 @@ function ns.OnMessage(data)
   end
   if not ns.pending then ns.Transport.StopPolling() end
   ns.UI.UpdateBusy()
+  -- the app answered: what it could not be asked while it was away is asked now (the long route's next part)
+  if data.final and (data.kind == "answer" or data.kind == "status") and ns.Map and ns.Map.Heard then ns.Map.Heard() end
 end

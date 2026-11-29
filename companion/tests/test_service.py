@@ -294,7 +294,7 @@ def test_mcp_server_protocol():
     names = [t["name"] for t in srv.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
     assert names == ["search_knowledge_base", "propose_addon_change", "save_memory", "delete_memory", "fetch_url",
                      "mark_on_map", "edit_route", "plan_route", "addon_options", "zone_quests", "quest_requirements",
-                     "dungeon_plan", "long_route",
+                     "quest_not_offered", "dungeon_plan", "long_route",
                      "gear_upgrades",
                      "map_notes", "pet_abilities", "way_to", "propose_auctions", "my_auctions",
                      "propose_auction_cancel", "propose_quest_abandon", "propose_vendor_action", "search_auction_house",
@@ -403,17 +403,20 @@ def test_prefetched_sources_only_when_used(env):
     assert [x["url"] for x in ctx.used_sources("The Barrow Deeps raid opens on 9 December.")] == ["u2", "u3"]
 
 def test_memory_follows_character_across_realm_names(tmp_path):
+    """Since client 1.60.1 the game gives no realm name ("Aldric-"): the memory of the key with the realm comes along.
+    Two realm names the app knows both of are two characters of one name (test_characters.py)."""
     from foreverai.memory import MemoryStore
     m = MemoryStore(tmp_path / "memory.json")
     m.add("Aldric-Old Realm", "Build: Beast Mastery by Gladius Gaming")
-    m.add("Aldric-New Realm", "Goal: level 10 today")
+    m.add("Aldric-", "Goal: level 10 today")
     m.add("Other-New Realm", "Another character")
-    texts = [i["text"] for i in m.get("Aldric-New Realm")]
-    assert texts == ["Build: Beast Mastery by Gladius Gaming", "Goal: level 10 today"] or \
-           sorted(texts) == sorted(["Build: Beast Mastery by Gladius Gaming", "Goal: level 10 today"])
-    assert [i["id"] for i in m.get("Aldric-New Realm")] == [1, 2]
+    texts = [i["text"] for i in m.get("Aldric-")]
+    assert texts == ["Build: Beast Mastery by Gladius Gaming", "Goal: level 10 today"]
+    assert [i["id"] for i in m.get("Aldric-")] == [1, 2]
     assert "Aldric-Old Realm" not in m._data and m.get("Other-New Realm")[0]["text"] == "Another character"
-    assert MemoryStore(tmp_path / "memory.json").get("Aldric-New Realm") == m.get("Aldric-New Realm")
+    assert MemoryStore(tmp_path / "memory.json").get("Aldric-") == m.get("Aldric-")
+    m.add("Other-Old Realm", "A namesake on another realm")
+    assert [i["text"] for i in m.get("Other-New Realm")] == ["Another character"]
 
 def test_addon_options_and_set_option(env):
     """The model looks the option up in the game, then proposes a validated change."""
@@ -2286,6 +2289,67 @@ def test_the_dungeons_for_the_characters_level_go_with_a_question(env, tmp_path)
                     "snapshot": {"player": {"level": 18}}})
         _wait_final(addons, 1)
         assert "## dungeons\n- The Deadmines (dungeon, levels 17-26): entrance at Westfall 42.5, 71.7" in seen[0]
+    finally:
+        ways.use_icons(None)
+
+def test_the_player_and_the_model_learn_when_the_ways_between_zones_are_missing(env, caplog):
+    """Since the player swapped Leatrix Maps for another map add-on, the app knew only the few built-in ways, said so
+    in one line of its log, and nothing else: the arrow stopped at zone borders and the model searched the web for
+    every crossing (answers of two minutes). Now the add-on is told with every status, the model with every question,
+    and putting the folder back works at the next question, without restarting the app."""
+    import logging
+    from foreverai import ways
+    svc, addons, _ = env
+    seen = []
+
+    class Client(FakeClient):
+        def chat_stream(self, model, messages, tools, search_mode, max_tokens):
+            seen.append(messages)
+            yield "text", "ok"
+
+    caplog.set_level(logging.INFO, logger="foreverai")
+    svc = Service(svc.store, None, addons, client_factory=Client, lookahead=4)
+    assert "ways between zones: only the few built in (Leatrix Maps is not installed)" in caplog.text
+    try:
+        missing = {"source": "builtin", "count": 3, "file": "missing"}
+        assert svc.status()["ways"] == missing
+
+        def ask(n, text, update=False):
+            svc.handle({"type": "question", "msgId": n, "session": "S", "nextInbox": n * 4, "conv": "w", "text": text,
+                        "news": update, "snapshot": {"player": {"level": 18}}})
+            return _wait_final(addons, n * 4)
+
+        final = ask(1, "jak dojsc do Arathi?")
+        assert final["status"]["ways"] == missing
+        system, user = seen[-1][0]["content"], seen[-1][-1]["content"]
+        block = user[user.index("# Ways between zones: missing in the app now"):user.index("# Current game state")]
+        assert "there is no Leatrix_Maps folder in Interface/AddOns now" in block
+        assert "It knows only the 3 built in" in block and "way_to and plan_route find no way into another zone" in block
+        assert "the Leatrix_Maps folder is missing, and that putting it back in Interface/AddOns is enough" in block
+        assert "the add-on need not be enabled in the game" in block
+        assert "never search the web crossing by crossing" in block
+        assert "Ways between zones" not in system  # (the system prompt stays the same all day, for the prompt cache)
+
+        # the player puts the folder back while the app runs: read with the next question, entrances and all
+        folder = addons / "Leatrix_Maps"
+        folder.mkdir()
+        (folder / "Leatrix_Maps_Icons.lua").write_text(
+            '\t\t--[[Westfall]] [1436] = {\n\t\t\t{"Dungeon", 42.5, 71.7, L["The Deadmines"], L["Dungeon"], dnTex, 17, 26},\n'
+            '\t\t\t{"Arrow", 62.0, 17.9, L["Elwynn Forest"], nil, arTex, nil, nil, nil, nil, nil, 5.4, 1429},\n\t\t},\n',
+            encoding="utf-8")
+        final = ask(2, "a teraz?")
+        assert final["status"]["ways"] == {"source": "leatrix", "count": 1, "file": "read"}
+        user = seen[-1][-1]["content"]
+        assert "# Ways between zones" not in user
+        assert "## dungeons\n- The Deadmines (dungeon, levels 17-26): entrance at Westfall 42.5, 71.7" in user
+        assert "ways between zones: Leatrix Maps' file is back: 1 crossings and rides from Leatrix Maps" in caplog.text
+        # the Refresh of the add-on's Settings looks at the file too
+        (folder / "Leatrix_Maps_Icons.lua").unlink()
+        svc.handle({"type": "status", "msgId": 3, "session": "S", "nextInbox": 12})
+        assert _wait_final(addons, 12)["status"]["ways"] == missing
+        # ... and so does the add-on's own update of a route
+        ask(4, "[Quest log changed] took [The People's Militia]. Update the route on the map.", update=True)
+        assert "# Ways between zones: missing in the app now" in seen[-1][-1]["content"]
     finally:
         ways.use_icons(None)
 

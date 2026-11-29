@@ -58,7 +58,8 @@ ALONE_M, ALONE_UNITS = 900, 25.0
 ALONG_TRIES, ALONG_MAX = 12, 8  # how many quests by the route are tried, and how many are taken along at most
 GRIND_KILLS = 20  # a quest that takes more kills than this is not done "on the way", however near its creatures are
 WIDE_UNITS = 3.0  # map units: two stops for one creature (or one object's spots) this near are one stop
-ABOVE_MAX = 2  # a quest this many levels above the character is still theirs to do along the way
+ABOVE_MAX = 2  # a quest this many levels above the character is still theirs to do (along the way, in the quest log,
+#                the next part of a chain); one further above waits for later unless the model names it
 NEAR_M, NEAR_UNITS, NEAR_MAX = 100, 2.0, 4  # a quest giver this close to the route is on it (metres; map units
 #                                             where nothing was measured); at most this many of them
 ON_THE_WAY_OUT = 1.5  # a zone left and entered again: what lies this many times the way to its exit away waits
@@ -600,7 +601,10 @@ def _merge(nodes: list[dict]) -> list[dict]:
         wide = (bool(a.get("mob")) and a.get("mob") == b.get("mob")) or any(
             t.get("spots") for t in list(a.get("tasks") or []) + list(b.get("tasks") or []))
         near = WIDE_UNITS if wide else 1.0
-        return (a["title"].lower() == b["title"].lower() and a["late"] == b["late"] and a["leg"] == b["leg"]
+        # (nor what is wanted first with what is not: the stop would be first and wait for what comes after it. A quest
+        # named first, turned in to the NPC of another quest, made the planner fail)
+        return (a["title"].lower() == b["title"].lower() and a["late"] == b["late"]
+                and bool(a.get("early")) == bool(b.get("early")) and a["leg"] == b["leg"]
                 and a["what"].startswith("turn in") == b["what"].startswith("turn in")
                 and abs(a["xy"][0] - b["xy"][0]) <= near and abs(a["xy"][1] - b["xy"][1]) <= near)
 
@@ -629,15 +633,19 @@ def _merge(nodes: list[dict]) -> list[dict]:
     return merged
 
 
-def _wanted(snapshot: dict, home: str, skip, use, new_quests, extras, along=None) -> dict:
+def _wanted(snapshot: dict, home: str, skip, use, new_quests, extras, along=None, first=None, last=None) -> dict:
     """The zones with something to do for a route, each with the places of it: where the quests of the log (not the
-    ones left out) are turned in and done, where the quests to pick up are offered, where the extra stops are."""
+    ones left out, nor the ones for later) are turned in and done, where the quests to pick up are offered, where the
+    extra stops are."""
     found: dict[str, list] = {}
+    level = (snapshot.get("player") or {}).get("level")  # the character's
 
     def add(zone, x, y) -> None:
         found.setdefault(str(zone), []).append((float(x), float(y)))
     for q in snapshot.get("quests") or []:
         if not isinstance(q, dict) or not q.get("title") or _named(str(q["title"]), skip):
+            continue
+        if _for_later(q, level, new_quests, first, last):
             continue
         for place in str(q.get("turnIn") or "").split(";")[:1]:
             m = _PLACE.match(place.strip())
@@ -645,6 +653,8 @@ def _wanted(snapshot: dict, home: str, skip, use, new_quests, extras, along=None
                 add(m.group("zone"), m.group("x"), m.group("y"))
         follow = _FOLLOW.match(str(q.get("next") or ""))
         giver = follow and _PLACE.match(follow.group("places").split(";")[0].strip())
+        if giver and _later(follow.group("level"), level) and not _asked(follow.group("title"), new_quests, first, last):
+            giver = None  # (for later: no stop of its own; taken at the turn-in's NPC, which is wanted already)
         if giver and not q.get("nextNeeds") and not refusal(snapshot, title=follow.group("title"), qid=q.get("nextId")):
             add(giver.group("zone"), giver.group("x"), giver.group("y"))
         if str(q.get("status") or "").startswith("READY"):
@@ -773,7 +783,8 @@ def refusals(snapshot: dict) -> list[dict]:
 
 def refusal(snapshot: dict, q: dict | None = None, title: str | None = None, qid=None) -> str | None:
     """"Harlo Barnaby did not offer it when the player talked to him (at level 25)" for a quest its NPC refused, by
-    number when both have one (the parts of a chain share a title), else by title; None for any other quest."""
+    number when both have one (the parts of a chain share a title), else by title; None for any other quest. The
+    player's own word (by "player": the ! of the stop in the add-on's list, or quest_not_offered) says so."""
     if q is not None:
         title, qid = str(q.get("title") or ""), q.get("id")
     low = str(title or "").strip("[] ").lower()
@@ -783,6 +794,9 @@ def refusal(snapshot: dict, q: dict | None = None, title: str | None = None, qid
         else:
             hit = bool(low) and str(r["title"]).lower() == low
         if hit:
+            if r.get("by") == "player":
+                at = f" (noted at level {r['level']})" if isinstance(r.get("level"), int) else ""
+                return f"the player says {r.get('npc') or 'its NPC'} does not give it{at}"
             at = f" (at level {r['level']})" if isinstance(r.get("level"), int) else ""
             return f"{r.get('npc') or 'its NPC'} did not offer it when the player talked to him{at}"
     return None
@@ -800,6 +814,30 @@ def _along(q: dict, title: str, along) -> bool:
     if isinstance(qid, int) and any(isinstance(n, int) for n in along or []):
         return qid in along
     return _named(title, along)
+
+
+def _later(quest_level, level) -> bool:
+    """Is a quest of this level one for later: more than ABOVE_MAX levels above the character (None: not known)?"""
+    try:
+        return level is not None and float(quest_level) > float(level) + ABOVE_MAX
+    except (TypeError, ValueError):
+        return False
+
+
+def _asked(title: str, new_quests, first, last) -> bool:
+    """Did the model name this quest (to pick it up, first or last)? A quest far above the character is planned then."""
+    return bool(_named(title, first) or _named(title, last)
+                or (isinstance(new_quests, list) and _named(title, new_quests)))
+
+
+def _for_later(q: dict, level, new_quests, first, last) -> bool:
+    """A quest of the quest log far above the character, not done yet and not named by the model: nothing of it is
+    planned (its turn-in is, once it is done). The route of a level 33 character planned the objectives of a quest of
+    level 37 that the route itself had picked up as the next part of a chain. Not a dungeon's or a raid's quest: that
+    is done in there, with a group, at the dungeon's level."""
+    return (not str(q.get("status") or "").startswith("READY") and _later(q.get("level"), level)
+            and str(q.get("type") or "").lower() not in ("dungeon", "raid")
+            and not _asked(str(q.get("title") or ""), new_quests, first, last))
 
 
 def plan_route(snapshot: dict, new_quests: bool | list = False, skip: list | None = None, last: list | None = None,
@@ -902,7 +940,8 @@ def _route(snapshot: dict, new_quests: bool | list = False, skip: list | None = 
                 opened.append((re.sub(r"\s*<[^>]*>", "", m.group("who")).strip(), region_of(m.group("zone"), (fx, fy)), (fx, fy)))
     ends_in = next((str(e.get("zone") or "") for e in extras if e.get("when") == "last" and e.get("zone")), None)
     # (the zone a new route is named to end in is where the player goes, with or without something to do there)
-    legs, targets, passed = _legs(then, zone, start, world, _wanted(snapshot, home, skip, use, new_quests, extras, along),
+    legs, targets, passed = _legs(then, zone, start, world,
+                                  _wanted(snapshot, home, skip, use, new_quests, extras, along, first, last),
                                   opened, keep_last=end is not None or not updating, ends_in=ends_in)
     zones = list(dict.fromkeys(leg["zone"] for leg in legs))
     elsewhere: dict[str, int] = {}  # zones with stops that are not on this route
@@ -964,6 +1003,9 @@ def _route(snapshot: dict, new_quests: bool | list = False, skip: list | None = 
             return
         if status.startswith("FAILED"):
             left_out.append(f"[{title}]: failed, abandon it and pick it up again")
+            return
+        if pick is None and _for_later(q, level, new_quests, first, last):
+            left_out.append(f"[{title}]: level {int(float(q['level']))}, for later")
             return
         ready = status.startswith("READY")
         todo = "; ".join(p.replace("[TO DO]", "").strip() for p in str(q.get("objectives") or "").split(";")
@@ -1119,10 +1161,17 @@ def _route(snapshot: dict, new_quests: bool | list = False, skip: list | None = 
                         # (the quest whose turn-in opens it: its NPC does not offer it before that)
                         **({"after": q["id"]} if isinstance(q.get("id"), int) else {})}
                 gleg = _leg_of(legs, gzone, gxy, leg)
+                # (one far above the character waits for later, unless the model named it: taken from the NPC the
+                # quest before it is turned in to, it costs nothing and is in the quest log when its level comes; a
+                # stop of its own it does not have. A level 33 character's route went on to an NPC for a level 39.)
+                high = _later(follow.group("level"), level) and not _asked(then, new_quests, first, last)
                 if (gleg == leg and giver.group("name").lower() == m.group("name").lower()
                         and abs(gxy[0] - turn_in["xy"][0]) <= 1.0 and abs(gxy[1] - turn_in["xy"][1]) <= 1.0):
-                    turn_in["what"] += f", then pick up [{then}]"
+                    turn_in["what"] += f", then pick up [{then}]" + (
+                        f" (level {follow.group('level')}, for later)" if high else "")
                     turn_in["tasks"].append(task)
+                elif high:
+                    left_out.append(f"[{then}]: level {follow.group('level')}, for later")
                 elif gleg is not None:
                     followers.append({"title": giver.group("name"), "what": f"pick up [{then}], which follows [{title}]",
                                       "xy": gxy, "leg": gleg, "after": [first_node + len(objectives) - 1],
@@ -1549,6 +1598,11 @@ def _route(snapshot: dict, new_quests: bool | list = False, skip: list | None = 
                          f"for {into}, so that the player is not sent there without knowing how to get there.")
     if left_out or passed:
         lines += ["Not on the route:"] + ["- " + x for x in left_out + passed]
+    if level is not None and any(re.search(r"level \d+, for later", x) for x in left_out + [st["what"] for st in stops]):
+        lines.append(f"For later: a quest more than {ABOVE_MAX} levels above the character (level {int(level)}) is not "
+                     "planned, and no stop is made to pick one up (one the NPC of a turn-in offers is taken there, for "
+                     "later). When the player wants one done now, name it in last or first (a quest of the quest log) "
+                     "or in new_quests (one to pick up).")
     there = world.route(zone, start, max(elsewhere, key=lambda z: (elsewhere[z], z))) if elsewhere and not hops else None
     if there and there[1]:
         nxt = max(elsewhere, key=lambda z: (elsewhere[z], z))

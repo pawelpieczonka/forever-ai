@@ -282,3 +282,91 @@ def test_the_update_after_an_npc_did_not_offer_the_quest_plans_the_route_without
     assert after and not any("Harlo" in t or "Longbraid" in t for t in after)
     assert any("Fitzsimmons" in t for t in after)
     assert "Harlo does not give it here" not in d["text"]  # (the planner answered: no model for the update)
+
+
+# ------------------------------------------------------------------------ the player's own word
+OWN = dict(HARLO, by="player")  # the ! of his stop in the add-on's list of stops, or quest_not_offered
+
+
+def test_the_players_own_word_is_said_as_such_wherever_the_quest_comes_up():
+    snap = wetlands(nearby=[DUN_MODR, LETTER], notOffered=[OWN])
+    said = "the player says Harlo Barnaby does not give it (noted at level 25)"
+    assert refusal(snap, {"id": 472, "title": "Fall of Dun Modr"}) == said
+    route = plan_route(snap, new_quests=["Fall of Dun Modr", "The Third Fleet"])
+    assert "Harlo Barnaby" not in [s["title"] for s in route["stops"]] and f"[Fall of Dun Modr]: {said}" in route["left_out"]
+    assert "Harlo Barnaby" not in [s["title"] for s in plan_route(snap, new_quests=True)["stops"]]
+    text = format_zone_quests("Wetlands", {"zone": "Wetlands", "level": 25, "quests": [DUN_MODR]}, [], snap)
+    assert f"— NOT OFFERED: {said}; do not plan it" in text
+    req = format_quest_requirements("Fall of Dun Modr", {"level": 25, "quests": [
+        {"id": 472, "title": "Fall of Dun Modr", "questie": "Available",
+         "notOffered": {"npc": "Harlo Barnaby", "level": 25, "by": "player"}}]})
+    assert "- The player says Harlo Barnaby does not give it (noted at level 25), although the game data says the " \
+           "character can take it" in req and "until he offers it after all or the player takes it back" in req
+    assert "tried again once the character gains a level" not in req
+    # a long route leaves it out, and the next part of its chain with it
+    part, problems = longroute.make_part({"title": "Menethil Harbor", "zone": "Wetlands",
+                                          "quests": ["Fall of Dun Modr", "The Third Fleet", "The Dark Iron War"]},
+                                         dict(snap, quests=[]), {472: dict(DUN_MODR, next="[The Dark Iron War] (level 27) "
+                                                                         "from Longbraid the Grim (Wetlands 49.8, 18.3)",
+                                                                         nextId=473), 288: dict(LETTER)}, set())
+    assert [q["title"] for q in part["quests"]] == ["The Third Fleet"]
+    assert any(p.startswith(f"[Fall of Dun Modr] is left out of part \"Menethil Harbor\": {said}") for p in problems)
+    assert any(p.startswith("[The Dark Iron War] is left out of part \"Menethil Harbor\": it follows [Fall of Dun Modr] "
+                            f"({said})") for p in problems), problems
+
+
+def _noter(calls, results, texts=None):
+    """The model: the tool calls of one answer in order, then a line."""
+    class Client(FakeClient):
+        def chat_stream(self, model, messages, tools, search_mode, max_tokens):
+            done = [m for m in messages if m["role"] == "tool"]
+            if len(done) < len(calls):
+                yield "tool_calls", [calls[len(done)]]
+                return
+            results[:] = [m["content"] for m in done]
+            yield "text", (texts or {}).get(len(calls), "Noted.")
+    return Client
+
+
+def test_quest_not_offered_notes_the_players_word_and_the_answer_plans_without_it(env):
+    """"Harlo nie daje tego questa, zapamiętaj to" (26.11, 15:04: it went into memory, which no planner reads). The
+    model's quest_not_offered: the add-on gets the note with the answer, as the player's own word, and plan_route in
+    the same answer leaves the quest out at once."""
+    store, addons, _ = env
+    results = []
+    calls = [ToolCall("t1", "quest_not_offered", '{"quest": "[Fall of Dun Modr]"}'),
+             ToolCall("t2", "plan_route", json.dumps({"new_quests": ["Fall of Dun Modr", "The Third Fleet"]}))]
+    svc = Service(store, None, addons, client_factory=_noter(calls, results), lookahead=4)
+    svc.game_call = lambda ctx, op, args, timeout=45.0: None
+    svc.handle({"type": "question", "msgId": 1, "session": "S", "nextInbox": 1, "conv": "c", "char": "Sim-Forever",
+                "text": "Harlo nie daje tego questa, zapamiętaj to",
+                "snapshot": wetlands(nearby=[DUN_MODR, LETTER], marks=["1. Harlo Barnaby — Wetlands 10.8, 55.9 (30 m)"])})
+    d = _wait_final(addons, 1)
+    # the number and the giver come from the game data the app has; the level is the character's
+    assert d["notOffered"] == [{"title": "Fall of Dun Modr", "id": 472, "npc": "Harlo Barnaby", "level": 25, "by": "player"}]
+    assert results[0].startswith("Noted for this character as the player's own word: Harlo Barnaby does not give "
+                                 "[Fall of Dun Modr].") and "also after a level up" in results[0]
+    assert "The stop of Harlo Barnaby on the map, and the ones only this quest needed, are done with" in results[0]
+    assert not any("Harlo" in m["title"] for m in d["marks"]) and any("Fitzsimmons" in m["title"] for m in d["marks"])
+    assert "[Fall of Dun Modr]: the player says Harlo Barnaby does not give it (noted at level 25)" in results[1]
+
+
+def test_quest_not_offered_takes_the_note_back_and_refuses_a_quest_of_the_log(env):
+    store, addons, _ = env
+    results = []
+    calls = [ToolCall("t1", "quest_not_offered", '{"quest": "Fall of Dun Modr", "clear": true}'),
+             ToolCall("t2", "plan_route", json.dumps({"new_quests": ["Fall of Dun Modr"]})),
+             ToolCall("t3", "quest_not_offered", '{"quest": "The Lost Ingots", "npc": "Glorin Steelbrow"}'),
+             ToolCall("t4", "quest_not_offered", '{"quest": ""}')]
+    svc = Service(store, None, addons, client_factory=_noter(calls, results), lookahead=4)
+    svc.game_call = lambda ctx, op, args, timeout=45.0: None
+    ingots = {"id": 290, "title": "The Lost Ingots", "level": 29, "status": "in progress",
+              "turnIn": "Glorin Steelbrow (Wetlands 10.6, 60.6)"}
+    svc.handle({"type": "question", "msgId": 1, "session": "S", "nextInbox": 1, "conv": "c", "char": "Sim-Forever",
+                "text": "Harlo daje już tego questa", "snapshot": wetlands([ingots], nearby=[DUN_MODR], notOffered=[OWN])})
+    d = _wait_final(addons, 1)
+    assert d["notOffered"] == [{"title": "Fall of Dun Modr", "id": 472, "clear": True}]
+    assert results[0].startswith("The note is taken back: [Fall of Dun Modr] can come on routes again")
+    assert any("Harlo Barnaby" in m["title"] for m in d["marks"])  # (planned with it again in the same answer)
+    assert results[2].startswith("Nothing noted: [The Lost Ingots] is in the quest log")
+    assert results[3].startswith("Give the quest's title")

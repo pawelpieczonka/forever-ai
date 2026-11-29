@@ -503,6 +503,9 @@ function UI.UpdateAnswer(data)
     end
     -- the stop the AI sends the player to now (edit_route go_to): the arrow leads there
     if type(data.goTo) == "table" and ns.Map then ns.Map.GoTo(data.goTo) end
+    -- what the player told the AI of a quest its NPC does not give (quest_not_offered): noted as the player's own word
+    -- once the route of this answer is on the map (a stop of the quest still on it is done with)
+    if type(data.notOffered) == "table" and ns.Map and ns.Map.NoteRefused then ns.Map.NoteRefused(data.notOffered) end
     if marked or type(data.route) == "table" then ns.char.routeRejected = nil end -- the player asked for this one
     -- The route was just looked at again by the AI: the stops that are done leave the list now. Unless nothing is
     -- left to do: then the route the player finished stays in the window (all done), not an empty space where the
@@ -1388,9 +1391,15 @@ function UI.AuctionCard(items, listName)
 end
 
 ------------------------------------------------------------------------ header / footer
+local waysKey -- what the app said of the ways between zones at the last status: when it changes, the strip follows
 function UI.UpdateHeader()
   if not main then return end
   local s = ns.db.status or {}
+  local key = type(s.ways) == "table" and (tostring(s.ways.source) .. "/" .. tostring(s.ways.file)) or ""
+  if key ~= waysKey then
+    waysKey = key
+    if UI.UpdateStrip then UI.UpdateStrip() end
+  end
   if s.provider == "claude_code" then
     local c = s.claude or {}
     pill:SetText("|cffe58b6aClaude|r  " .. esc((tostring(c.model or "?"):gsub("^claude%-", ""):gsub("%-", " "))) .. "  ·  " .. esc(ns.EffortName(c.effort)))
@@ -1542,6 +1551,24 @@ function UI.RefreshMemory()
   p.empty:SetShown(mem == nil or #mem == 0)
 end
 
+------------------------------------------------------------------------ the ways between zones the app knows
+-- The app reads them (every road across a zone border, the boats, the tram, the portals) and the dungeon entrances
+-- from the files of Leatrix Maps in Interface\AddOns, whether or not that add-on is enabled in the game. Without
+-- them it knows only the few built into it, and it says so with every status: { source = "leatrix" | "mapnotes" |
+-- "builtin", count = how many ways, file = "read" | "empty" | "missing" }. nil: the app has not said (older than
+-- 0.10.1). Without this the player never learnt why the arrow no longer led into the next zone.
+local function waysInfo()
+  local w = (ns.db.status or {}).ways
+  return type(w) == "table" and w or nil
+end
+
+function UI.WaysMissing()
+  local w = waysInfo()
+  return w ~= nil and w.source ~= "leatrix"
+end
+
+local WAYS_FIX = "The Leatrix_Maps folder in Interface\\AddOns is enough, even with the add-on disabled in the game."
+
 ------------------------------------------------------------------------ settings panel
 -- The AI (provider, model, thinking level, web search, keys) is chosen in the ForeverAI app window: a change made
 -- here had to go to the app as a screenshot and its reply used up an inbox. The game shows what the app reported.
@@ -1582,10 +1609,26 @@ function UI.RefreshSettings()
   for _, b in ipairs(S.fonts) do b:SetActive(b.size == ns.db.fontSize) end
   for _, a in ipairs(S.addons or {}) do
     local loaded = C_AddOns.IsAddOnLoaded(a.folder)
+    local ok, note, warn = loaded, loaded and "" or " (not loaded)", nil
+    local w = a.folder == "Leatrix_Maps" and waysInfo()
+    if w then
+      -- the app needs only the file in its folder: the line says whether the app has it, loaded in the game or not
+      local count = tonumber(w.count) or 0
+      if w.file == "read" then
+        ok = true
+        note = string.format(" (%sthe app reads its file: %d ways)", loaded and "" or "not loaded; ", count)
+      else
+        ok = false
+        note = w.file == "empty" and " (the app cannot read the ways in its file)"
+          or loaded and " (loaded, but the app finds no Leatrix_Maps folder)" or " (no Leatrix_Maps folder)"
+        warn = string.format("Without it the app knows only %d ways between zones, so routes into other zones are "
+          .. "only approximate. %s", count, WAYS_FIX)
+      end
+    end
     -- a tick or a cross (the game's own ready-check marks: its fonts have neither sign), then what the add-on gives
     a.line:SetText(string.format("|T%s:14:14:0:-1|t %s%s|r  |cff7f8a99%s%s|r",
-      loaded and "Interface\\RaidFrame\\ReadyCheck-Ready" or "Interface\\RaidFrame\\ReadyCheck-NotReady",
-      loaded and "|cffe6e9ec" or "|cffb0b6bd", a.name, a.what, loaded and "" or " (not loaded)"))
+      ok and "Interface\\RaidFrame\\ReadyCheck-Ready" or "Interface\\RaidFrame\\ReadyCheck-NotReady",
+      ok and "|cffe6e9ec" or "|cffb0b6bd", a.name, a.what, note) .. (warn and ("\n|cffffc060" .. warn .. "|r") or ""))
   end
   S.Layout()
 end
@@ -1819,6 +1862,16 @@ local SUGGESTIONS = {
 -- chip each, above the text field, with a button that ends it. The strip slides open and closed.
 local STRIP_ROW, STRIP_GAP, CHIP_ACTION_W, CHIP_SWITCH_W = 22, 4, 34, 22
 local chips = {}
+local waysHidden -- the player closed the warning that the app knows no ways between zones (until /reload)
+
+-- why a route into another zone is only approximate when the app knows no ways between zones, and what to do
+local function waysHint(w)
+  local why = w.file == "empty" and "it cannot read the ways in the file of your Leatrix Maps"
+    or "it finds no Leatrix_Maps folder in Interface\\AddOns"
+  return string.format("The ForeverAI app knows only %d ways between zones: it reads them from Leatrix Maps, and %s. "
+    .. "This route goes into another zone, so its way there is only approximate and the arrow may not lead across."
+    .. "\n\n%s The app looks for it again with your next question.", tonumber(w.count) or 0, why, WAYS_FIX)
+end
 
 local function Chip(parent)
   local c = CreateFrame("Frame", nil, parent, "BackdropTemplate")
@@ -1844,6 +1897,19 @@ local function Chip(parent)
   c.switch.icon:SetPoint("CENTER")
   c.switch.icon:SetTexture(ROUTE_AUTO_ICON)
   c.switch:Hide()
+  -- a chip that explains itself (a warning): its words in full, and what to do, while the mouse is over it
+  c:SetScript("OnEnter", function(self)
+    if not self.hint then return end
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:SetText(self.hint, 1, 1, 1, 1, true)
+    GameTooltip:Show()
+    ns.ApplyTooltipFont()
+    self.hinted = true
+  end)
+  c:SetScript("OnLeave", function(self)
+    if self.hinted then GameTooltip:Hide() end
+    self.hinted = nil
+  end)
   return c
 end
 
@@ -1856,6 +1922,8 @@ local function layoutChips(items, width)
     c.dot:SetColorTexture(unpack(it.color))
     c.text:SetWidth(0)
     c.text:SetText(it.text)
+    c.hint = it.hint
+    c:EnableMouse(it.hint ~= nil) -- (only a chip with a tooltip of its own takes the mouse)
     c.close.tip, c.onClose = it.tip, it.close
     c.onAction = it.action and it.action.fn or nil
     if it.action then
@@ -1919,9 +1987,42 @@ local longEndAt -- the first click on the x of the long route's chip (a second o
 local LONG_END_S = 4
 local routeRows = {}
 local ROUTE_ROW = 20
+-- the first click on the ! of a stop (a second one notes that its NPC does not give its quests): { title, at }
+local refuseAsk
+local REFUSE_S = 4
+local updateRoute
+
+-- the tooltip of a button the mouse is over says what a click on it does now
+local function retip(b)
+  if b:IsShown() and b:IsMouseOver() and b:GetScript("OnEnter") then b:GetScript("OnEnter")(b) end
+end
+
+-- The ! of a stop where quests are to be picked up: its NPC does not give them (no ! over him, and nothing opens when
+-- the player talks to him, so the add-on cannot see it). Two clicks: the note stays until he offers them after all.
+local function refuseClick(r)
+  local now = GetTime()
+  if refuseAsk and refuseAsk.title == r.title and now - refuseAsk.at < REFUSE_S then
+    refuseAsk = nil
+    GameTooltip:Hide()
+    ns.Map.ReportRefused(r.index)
+  else
+    local ask = { title = r.title, at = now }
+    refuseAsk = ask
+    C_Timer.After(REFUSE_S, function()
+      if refuseAsk == ask then
+        refuseAsk = nil
+        updateRoute()
+        retip(r.refuse)
+      end
+    end)
+  end
+  updateRoute()
+  retip(r.refuse)
+end
 
 -- A row is a button: a click makes its stop the one to go to (the arrow leads there). The stop the arrow leads to is
--- lit up, with a bar at its left edge. The padlock keeps a stop on the route; x takes it off.
+-- lit up, with a bar at its left edge. The padlock keeps a stop on the route; x takes it off; ! (at a stop where
+-- quests are to be picked up) says that its NPC does not give them.
 local function RouteRow(parent)
   local r = CreateFrame("Button", nil, parent)
   r:SetHeight(ROUTE_ROW)
@@ -1963,6 +2064,9 @@ local function RouteRow(parent)
   r.lock.icon:SetSize(13, 13)
   r.lock.icon:SetPoint("CENTER")
   r.lock.icon:SetTexture(LOCK_ICON)
+  r.refuse = Btn(r, "!", 20, 18, function() refuseClick(r) end, "ghost")
+  r.refuse:SetPoint("RIGHT", r.lock, "LEFT", -2, 0)
+  r.refuse:Hide()
   r.text = label(r, "", F.small)
   r.text:SetPoint("LEFT", 10, 0)
   r.text:SetPoint("RIGHT", r.lock, "LEFT", -6, 0)
@@ -1973,7 +2077,7 @@ local function RouteRow(parent)
   return r
 end
 
-local function updateRoute()
+function updateRoute()
   if not routeList then return end
   local stops = routeOpen and ns.Map and ns.Map.List() or {}
   if #stops == 0 then routeOpen = false end -- the route is gone: the list closes with it
@@ -1987,7 +2091,19 @@ local function updateRoute()
     local where = s.meters and (s.meters .. " m") or string.format("%s %.1f, %.1f", tostring(s.zone or ""), s.x, s.y)
     -- the stop the arrow leads to stands out
     r.current, r.locked, r.waits, r.done, r.what = s.current, s.locked, s.waits, s.done, s.what
-    if s.done then -- done: greyed out, still on the list until the route is updated
+    r.title = s.title
+    -- its ! (quests to pick up there): the first click asks for a second one, which notes them
+    local report = s.report and not s.done and ns.Map.NotGiven and ns.Map.NotGiven(s.report) or nil
+    local asking = report and refuseAsk and refuseAsk.title == s.title
+    r.refuse:SetShown(report ~= nil)
+    r.refuse:SetActive(asking and true or false)
+    r.refuse.tip = report and (asking and ("Click ! again to note it: " .. report .. ". The route goes on without it.")
+      or (report .. "? No ! over him, and nothing opens when you talk to him: click ! twice to note it. The route goes "
+        .. "on without it, and your routes leave it out until he offers it after all."))
+    r.text:SetPoint("RIGHT", report and r.refuse or r.lock, "LEFT", -6, 0)
+    if asking then
+      r.text:SetText(string.format("|cffff9a9aClick ! again: %s|r", esc(report)))
+    elseif s.done then -- done: greyed out, still on the list until the route is updated
       r.text:SetText(string.format("|cff6a7380%d. %s · done|r", i, esc(s.title)))
     else
       -- what to do there, in brackets: the list is read without the answer that planned it
@@ -2076,11 +2192,28 @@ function UI.UpdateStrip()
       } or nil,
     }
   end
+  -- the route leads into another zone, and the app knows no ways between zones (no Leatrix Maps): said where the
+  -- player looks, with why and what to do when the mouse is over it
+  local ways = waysInfo()
+  if all > 0 and not waysHidden and UI.WaysMissing() and ns.Map.LeavesZone and ns.Map.LeavesZone() then
+    items[#items + 1] = {
+      color = { 1, 0.75, 0.38, 1 },
+      text = "|cffffc060No ways between zones: Leatrix Maps " .. (ways.file == "empty" and "unreadable" or "not found") .. "|r",
+      hint = waysHint(ways),
+      tip = "Hide this warning until /reload",
+      close = function()
+        waysHidden = true
+        UI.UpdateStrip()
+      end,
+    }
+  end
   updateRoute()
   local h = layoutChips(items, math.max(100, strip:GetWidth()))
   if h > 0 then strip.full = h end
   slideStrip(h)
 end
+-- (a route may lead out of the zone the player is in now, or no longer)
+ns.On("ZONE_CHANGED_NEW_AREA", function() UI.UpdateStrip() end)
 
 local function build()
   local pos = ns.db.window
