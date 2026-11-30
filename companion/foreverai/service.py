@@ -44,8 +44,10 @@ FIRST_FLUSH_S = 1.0
 FLUSH_EVERY_S = 1.5
 VENDOR_PRICES_S = 10.0  # how long a vendor sale waits for the auction prices of its items (a lookup in price data)
 RETRY_TEXT_S = 1.0      # the addon reads the next inbox this soon while text is streaming: the end is near
-RETRY_THINKING_S = 3.0  # ... and at most this late while the model is thinking or using tools (the add-on looks
-                        # sooner by itself in the first half minute of a question: Transport.lua, pace)
+RETRY_THINKING_S = 5.0  # ... and at most this late while the model is thinking or using tools (the add-on looks
+                        # sooner by itself in the first two minutes of a question: Transport.lua, pace)
+WRITING = "Writing…"    # the phase while text is streaming: the only one with the quick pace. A model that wrote a
+                        # line and then thinks or calls tools for minutes would use up an inbox a second otherwise.
 # a Gemini model that could not answer is skipped (the fallback answers) until a probe in the background, at most this
 # often, finds that it can again
 GEMINI_RECHECK_S = 120
@@ -81,63 +83,112 @@ def model_name(model_id: str) -> str:
 
 
 class InboxWriter:
-    """Writes the latest reply state into the next ``lookahead`` inboxes.
+    """Writes the latest reply state into the inboxes ahead of the add-on.
 
     The game indexes addon files only when the UI loads, so there is no way to signal "ready" with new files.
-    Instead the addon reads one inbox every ~2.5 s (each LoadOnDemand addon can be read once per UI session) and
+    Instead the addon reads one inbox every few seconds (each LoadOnDemand addon can be read once per UI session) and
     every inbox ahead of it always holds the newest state of the reply.
     """
 
     NEAR = 8  # inboxes a state is always written to, even with a newer one waiting
+    # While an answer is worked on, its state is written again when nothing was written for this long: the inboxes go
+    # on in front of the add-on through a long silence of the model, and the add-on, which sees the state change, knows
+    # that the app is still there (it gives up on an answer whose state stops changing: Transport.lua)
+    BEAT_S = 30.0
+    BEAT_FOR_S = claude_code.MAX_TURN_S + 300  # ... for at most this long: an answer that never ends is let go
 
-    # the addon reads one inbox every >=1 s (2-4 s in practice) for up to 300 s -> 200 covers the whole wait
-    def __init__(self, addons_dir: Path, session: str, next_inbox: int, pool: int, lookahead: int = 200):
+    # The add-on reads an inbox at most once a second (1.5-5 s in practice), so the state goes to ``lookahead`` inboxes
+    # from the first and one more for every second the answer has taken: an answer of any length stays in front of the
+    # add-on, as long as the pool lasts. (0.10.1 wrote 200 in all, enough for 300 s.)
+    def __init__(self, addons_dir: Path, session: str, next_inbox: int, pool: int, lookahead: int = 200,
+                 cancel: threading.Event | None = None):
         self.addons_dir = addons_dir
         self.session = session
         self.base = int(next_inbox)
         self.pool = pool
         self.lookahead = lookahead
+        self.cancel = cancel  # set when a newer question takes the place of this answer: nothing more is written
         self.seq = 0
         self.requests: list[dict] = []  # work the game should do for the model (e.g. read an add-on's options)
         self.last: dict | None = None
+        self.done = False  # a final state is written: no state of the answer in progress takes its place
+        self.started = time.monotonic()
+        self._wrote = self.started  # when a state was written last
         self._lock = threading.Lock()
         self._asked = 0  # states handed to send() so far: one still being written sees that a newer one waits
         self._asked_lock = threading.Lock()
+        self._beat: threading.Thread | None = None
+        self._stop = threading.Event()
+
+    def window(self) -> tuple[int, int]:
+        """The inboxes a state goes to now (first, last)."""
+        grown = int(time.monotonic() - self.started)
+        return self.base, min(self.pool, self.base + self.lookahead - 1 + grown)
+
+    def _gone(self) -> bool:
+        return self.cancel is not None and self.cancel.is_set()
 
     def send(self, payload: dict) -> bool:
-        last = min(self.pool, self.base + self.lookahead - 1)
-        if self.base > last:
-            log.warning("inbox pool exhausted (base=%s pool=%s)", self.base, self.pool)
-            return False
+        final = bool(payload.get("final"))
         with self._asked_lock:
             self._asked += 1
         with self._lock:
+            first, last = self.window()
+            if first > last:
+                log.warning("inbox pool exhausted (base=%s pool=%s)", self.base, self.pool)
+                return False
+            if self._gone() or (self.done and not final):
+                return False
             mine = self._asked
             self.seq += 1
             body = {"v": 1, "session": self.session, "seq": self.seq, **payload}
-            if not payload.get("final"):
+            if not final:
                 self.last = dict(payload)
+                body["beat"] = self.BEAT_S  # (the add-on gives up when the state stops changing)
                 if self.requests:
                     body["requests"] = list(self.requests)
                     body["retryAfter"] = 1.0  # the game should pick the request up quickly
             text = encode_inbox(body)  # once for all of them: only the inbox's number differs
-            for n in range(self.base, last + 1):
+            for n in range(first, last + 1):
+                if self._gone():
+                    break
                 write_inbox(self.addons_dir, n, body, text)
                 # Writing them all takes a few hundred milliseconds. A newer state that waits for the lock (a request
                 # for the game, the next piece of text) writes every inbox again from the first: this one stops, so the
                 # newer one is in front of the add-on sooner. A final state is always written out.
-                if self._asked != mine and not body.get("final") and n - self.base >= self.NEAR:
+                if self._asked != mine and not final and n - first >= self.NEAR:
                     break
-        log.info("inbox %03d-%03d <- %s seq=%s final=%s len=%s req=%s", self.base, last, body.get("kind"), self.seq,
+            self._wrote = time.monotonic()
+            if final:
+                self.done = True
+                self._stop.set()
+        log.info("inbox %03d-%03d <- %s seq=%s final=%s len=%s req=%s", first, last, body.get("kind"), self.seq,
                  body.get("final"), len(body.get("text") or ""), len(body.get("requests") or []))
-        if body.get("final") and body.get("kind") == "answer":
+        if final and body.get("kind") == "answer":
             activity.info("Answer · %s s · %s", body.get("secs", "?"), body.get("model") or "AI")
         elif body.get("kind") == "error":
             activity.warning("Error: %s", str(body.get("text") or "")[:140])
+        if not final and self._beat is None:
+            self._beat = threading.Thread(target=self._beating, daemon=True, name="inbox-beat")
+            self._beat.start()
         return True
 
+    def _beating(self) -> None:
+        while not self._stop.wait(min(self.BEAT_S, 5.0)):
+            if self.done or self._gone() or time.monotonic() - self.started > self.BEAT_FOR_S:
+                return
+            last = self.last
+            if time.monotonic() - self._wrote >= self.BEAT_S and last is not None:
+                # nothing came for a while: whatever comes next, no text is streaming now (a session that stalled in
+                # the middle of its text would keep the add-on at an inbox a second otherwise)
+                try:
+                    self.send(dict(last, retryAfter=max(float(last.get("retryAfter") or 0), RETRY_THINKING_S)))
+                except OSError as e:  # (the game folder went away)
+                    log.warning("inbox %03d: the state could not be written again: %s", self.base, e)
+                    return
+
     def resend(self) -> None:
-        """Publish the current (non-final) state again, e.g. after a game request was added."""
+        """Publish the current (non-final) state again, e.g. after a game request was added or answered."""
         if self.last is not None:
             self.send(dict(self.last))
 
@@ -900,12 +951,15 @@ class Service:
         if kind == "question":
             self._save_snapshot(msg)
             sess = str(msg.get("session"))
+            # The add-on waits for one answer at a time, so a question ends every answer still worked on: in this UI
+            # session the add-on gave up on it, and after a /reload it can no longer read it, while it would go on
+            # writing into the inboxes the new session reads from the first.
             with self._lock:
-                old = self._cancel.get(sess)
-                if old:
+                for old in self._cancel.values():
                     old.set()
                 ev = threading.Event()
-                self._cancel[sess] = ev
+                self._cancel = {sess: ev}
+            writer.cancel = ev
             # the AI in use goes with the first reply: the game header follows a change made in the app window
             writer.send({"kind": "answer", "final": False, "msgId": msg.get("msgId"), "text": "",
                          "phase": "Thinking…", "retryAfter": RETRY_THINKING_S, "ai": self.ai_status()})
@@ -1505,7 +1559,7 @@ class Service:
                 if text == last_sent[1] and phase == last_sent[2]:
                     return
             writer.send({"kind": "answer", "final": False, "msgId": msg_id, "text": md_to_wow(text) if text else "",
-                         "phase": phase, "retryAfter": RETRY_TEXT_S if text else RETRY_THINKING_S})
+                         "phase": phase, "retryAfter": RETRY_TEXT_S if phase == WRITING else RETRY_THINKING_S})
             last_sent[:] = [now, text, phase]
 
         def set_phase(p: str) -> None:
@@ -1529,7 +1583,7 @@ class Service:
                 if kind == "text":
                     text += val
                     round_text += val
-                    phase = "Writing…"
+                    phase = WRITING
                     flush()
                 elif kind == "annotations":
                     for a in val:
@@ -3249,6 +3303,9 @@ class Service:
                 self._game_pending.pop(rid, None)
             if req in ctx.writer.requests:
                 ctx.writer.requests.remove(req)
+                # The request leaves the inboxes too, with its quick pace: the state that holds it would keep the
+                # add-on reading an inbox a second until the next one is written, minutes later in a long answer.
+                ctx.writer.resend()
         return slot["result"]
 
     def _game_result(self, msg: dict) -> None:
@@ -3396,7 +3453,7 @@ class Service:
                 return
             writer.send({"kind": "answer", "final": False, "msgId": msg_id, "phase": state["phase"],
                          "text": md_to_wow(state["text"]) if state["text"] else "",
-                         "retryAfter": RETRY_TEXT_S if state["text"] else RETRY_THINKING_S})
+                         "retryAfter": RETRY_TEXT_S if state["phase"] == WRITING else RETRY_THINKING_S})
             state["sent"] = (now, state["text"], state["phase"])
 
         def set_phase(p: str) -> None:
@@ -3404,13 +3461,16 @@ class Service:
                 state["phase"] = p
                 flush(force=True)
         ctx.phase_cb = set_phase
-        final, broken, ended = None, False, None
+        final, broken, ended, stalled = None, False, None, False
         for kind, val in session.turn(prompt, images):
             if cancel.is_set():
                 log.info("claude answer %s cancelled", msg_id)
                 break
-            if kind == "ended":
-                ended = str(val)  # the session ended in the middle of the answer: see below
+            if kind in ("ended", "timeout"):
+                # the session ended, or stopped answering, in the middle of the answer: see below
+                ended, stalled = str(val), kind == "timeout"
+                if stalled:
+                    log.warning("claude answer %s: %s", msg_id, val)
                 break
             if kind == "unsettled":
                 # The session had not finished its previous answer: it is in no known state. The question goes to
@@ -3429,22 +3489,26 @@ class Service:
                     break
                 continue
             if kind == "text":
-                state["text"], state["phase"] = str(val), "Writing…"
+                state["text"], state["phase"] = str(val), WRITING
                 flush()
             elif kind == "phase":
+                # (always written: a phase after text slows the add-on down, which a skipped flush would leave fast
+                # through all of the thinking or the tool call that comes now)
                 state["phase"] = str(val)
-                flush()
+                flush(force=True)
             elif kind == "final":
                 final = str(val or state["text"])
             elif kind == "error":
                 writer.send({"kind": "error", "final": True, "msgId": msg_id, "text": str(val),
                              "status": self.status()})
                 break
-        # The session ended in the middle of the answer. The route plan_route made is put on the map, with a line of
-        # the app's own; with nothing done yet, the question goes to a new session, once.
+        # The session ended (or stopped answering) in the middle of the answer. The route plan_route made is put on the
+        # map, with a line of the app's own; with nothing done yet, the question goes to a new session, once. One that
+        # stopped answering is not asked again: that would make the player wait as long once more.
         if ended is not None and not cancel.is_set():
             if ctx.route_marked and ctx.marks:
-                log.warning("claude session ended in the middle of an answer: the route made is sent with a line of the app's")
+                log.warning("claude session %s in the middle of an answer: the route made is sent with a line of the app's",
+                            "stopped answering" if stalled else "ended")
                 with self._claude_lock:  # (the session is gone: the next question starts a new one)
                     if self._claude is session:
                         self._drop_claude()
@@ -3452,7 +3516,7 @@ class Service:
                         self._drop_claude(side=True)
                 final = ("The route is on the map: " + ", ".join(re.sub(r"^\d+[.)]\s*", "", m["title"]) for m in ctx.marks)
                          + ". (The AI stopped before it could say more: ask again for the details.)")
-            elif ctx.tool_calls == 0 and not again:
+            elif ctx.tool_calls == 0 and not again and not stalled:
                 log.warning("claude session ended in the middle of an answer: asking again on a new session")
                 broken = True
             else:
