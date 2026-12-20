@@ -156,3 +156,31 @@ def test_a_limit_hit_while_streaming_is_explained():
 
     events = list(_client(handler).chat_stream("google/gemma-4-31b-it:free", [], search_mode="never"))
     assert events[0][0] == "error" and "20 requests a minute" in events[0][1]
+
+
+def test_models_include_metadata_batch_flag_and_normalize_negative_pricing():
+    def handler(request):
+        return httpx.Response(200, json={"data": [
+            {"id": "google/gemini-4-neon", "name": "Google: Gemini 4 Neon", "created": 1797000000,
+             "description": "Fast frontier model", "context_length": 1048576,
+             "pricing": {"prompt": "0.000001", "completion": "0.000004"},
+             "supported_parameters": ["tools"],
+             "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}},
+            {"id": "google/gemini-4-neon:batch", "name": "Google: Gemini 4 Neon (batch)", "created": 1797000000,
+             "pricing": {"prompt": "0.0000005", "completion": "0.000002"},
+             "supported_parameters": ["tools"],
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+            {"id": "openrouter/auto", "name": "Auto Router", "created": 1700000000,
+             "description": "Picks best model", "context_length": 200000,
+             "pricing": {"prompt": "-1", "completion": "-1"},
+             "supported_parameters": ["tools"],
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+        ]})
+
+    by_id = {m["id"]: m for m in _client(handler).models()}
+    neon = by_id["google/gemini-4-neon"]
+    assert neon["created"] == 1797000000.0 and neon["description"] == "Fast frontier model"
+    assert neon["batch"] is False and neon["in"] == 1.0 and neon["out"] == 4.0 and neon["free"] is False
+    assert by_id["google/gemini-4-neon:batch"]["batch"] is True
+    auto = by_id["openrouter/auto"]
+    assert auto["in"] is None and auto["out"] is None and auto["free"] is False and auto["batch"] is False

@@ -18,7 +18,8 @@ NEWS_LISTINGS = [
 ]
 MAX_NEWS_PAGES = 20  # older listing pages (?page=N) are read until one has no Forever article
 NEWS_BASE = "https://worldofwarcraft.blizzard.com/en-us/news/"
-FORUM_THREADS = ["https://us.forums.blizzard.com/en/wow/t/2360696"]  # WoW Forever development notes
+# Retired beta dev-notes thread 2360696 now returns HTTP 404; its archived posts remain preserved in seed/kb.sqlite.
+FORUM_THREADS: list[str] = []
 
 
 def _article_ids(listing_html: str) -> set[str]:
@@ -130,6 +131,8 @@ def sync_blizzard(kb: KB, transport: httpx.BaseTransport | None = None, min_inte
         for thread in FORUM_THREADS:
             try:
                 r = get(thread + ".json")
+                if r.status_code in (404, 410):
+                    continue
                 if r.status_code != 200:
                     report["errors"].append(f"{thread}: HTTP {r.status_code}")
                     continue

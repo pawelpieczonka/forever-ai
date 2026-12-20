@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -51,6 +52,8 @@ WRITING = "Writing…"    # the phase while text is streaming: the only one with
 # a Gemini model that could not answer is skipped (the fallback answers) until a probe in the background, at most this
 # often, finds that it can again
 GEMINI_RECHECK_S = 120
+MODEL_CACHE_TTL_S = 3600
+NEW_MODEL_DAYS = 7
 MAX_TOOL_ROUNDS = 5
 # OpenRouter's web search is paid per search, also with a free model: with one it is used only while the balance covers
 # a few searches, since a balance below zero stops free models too
@@ -74,12 +77,28 @@ KB_MISS_WEB = (" When the answer depends on it (an event, a system, a change in 
                "another question in place of the one asked.")
 
 
-def model_name(model_id: str) -> str:
+def model_name(model_id: str, models: list[dict] | None = None) -> str:
     """claude-haiku-5-5 -> Haiku 5.5 (OpenRouter ids are shown as they are)."""
+    for m in models or ():
+        if m.get("id") == model_id and m.get("name"):
+            return m["name"]
     for m in claude_code.CLAUDE_MODELS:
         if m["id"] == model_id:
             return m["name"]
+    if str(model_id).startswith("claude-"):
+        return claude_code.format_model_name(model_id)
     return model_id
+
+
+def _disambiguate_choices(items: list[dict]) -> list[dict]:
+    """Append `` (id)`` to display names shared by more than one item so combobox lookup stays unique."""
+    counts: dict[str, int] = {}
+    for item in items:
+        counts[item["name"]] = counts.get(item["name"], 0) + 1
+    return [
+        dict(item, name=f"{item['name']} ({item['id']})" if counts[item["name"]] > 1 else item["name"])
+        for item in items
+    ]
 
 
 class InboxWriter:
@@ -876,6 +895,11 @@ class Service:
         self._key_info: tuple[dict, float] | None = None  # OpenRouter's /key: the free models' requests of the day
         self._models: tuple[list[dict], float] | None = None
         self._gemini_models: tuple[list[dict], float] | None = None
+        self._claude_models: tuple[list[dict], float, bool] | None = None  # (models, fetched_at, is_live)
+        self._models_lock = threading.Lock()
+        self._models_rev: dict[str, int] = {"openrouter": 0, "gemini": 0, "claude_code": 0}
+        self._models_error: dict[str, str | None] = {"openrouter": None, "gemini": None, "claude_code": None}
+        self._known_models_path = self.store.path.parent / "known_models.json"
         self._gemini_down: dict[str, float] = {}  # model the fallback answers for -> when it is checked again
         self._cancel: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
@@ -989,22 +1013,38 @@ class Service:
         self.store.update(provider=value)
         self.prewarm_later()
         s = self.store.settings
-        label = {"claude_code": f"Claude Code · {model_name(s.claude_model)} · thinking {EFFORT_NAMES.get(s.claude_effort, s.claude_effort)}",
+        label = {"claude_code": f"Claude Code · {self.claude_model_name(s.claude_model)} · thinking {EFFORT_NAMES.get(s.claude_effort, s.claude_effort)}",
                  "gemini": f"Google Gemini · {s.gemini_model}"}.get(value, f"OpenRouter · {s.model}")
         activity.info("AI provider: %s", label)
         return True, "AI provider: " + label
+
+    def claude_model_name(self, model_id: str) -> str:
+        cached = self._claude_models[0] if self._claude_models else None
+        return model_name(model_id, cached)
+
+    def _cache_age(self, provider: str) -> float:
+        entry = {"openrouter": self._models, "gemini": self._gemini_models, "claude_code": self._claude_models}.get(provider)
+        return (time.time() - entry[1]) if entry else 0.0
 
     def _model_problem(self, provider: str, model: str) -> str | None:
         """Why this model cannot be used with the provider; None when it can."""
         if provider == "claude_code":
             known = {m["id"] for m in claude_code.CLAUDE_MODELS} | {"sonnet", "opus", "haiku", "fable"}
+            for m in self.claude_models():
+                known.add(m["id"])
+                if m.get("alias"):
+                    known.add(m["alias"])
             return None if model in known or model.startswith("claude-") else f"{model} is not a Claude model."
         if provider == "gemini":
             ids = {m["id"] for m in self.gemini_models()}
+            if ids and model not in ids and not model.endswith("-latest") and self._cache_age("gemini") > 60:
+                ids = {m["id"] for m in self.gemini_models(fresh=True)}
             if not gemini.is_chat_model(model) or (ids and model not in ids and not model.endswith("-latest")):
                 return f"{model} is not a Gemini chat model available to this key."
             return None
         ids = {m["id"] for m in self.models()}
+        if ids and model not in ids and self._cache_age("openrouter") > 60:
+            ids = {m["id"] for m in self.models(fresh=True)}
         return f"Model {model} does not exist on OpenRouter." if ids and model not in ids else None
 
     def set_model(self, model: str) -> tuple[bool, str]:
@@ -1019,7 +1059,7 @@ class Service:
         if provider == "claude_code":
             self.store.update(claude_model=model)
             self.prewarm_later()
-            text = f"Claude model: {model_name(model)}"
+            text = f"Claude model: {self.claude_model_name(model)}"
         elif provider == "gemini":
             self.store.update(gemini_model=model)
             self._gemini_down.pop(model, None)  # chosen again: it gets another chance
@@ -1044,7 +1084,7 @@ class Service:
             if problem:
                 return False, problem
             chosen[provider] = model
-            text = "Route updates: " + (model_name(model) if provider == "claude_code" else model)
+            text = "Route updates: " + (self.claude_model_name(model) if provider == "claude_code" else model)
         self.store.update(route_model=chosen)
         activity.info(text)
         return True, text
@@ -1108,27 +1148,281 @@ class Service:
         activity.info(text)
         return True, text
 
+    _FAV_FIELDS = {"openrouter": "favorites", "gemini": "gemini_favorites", "claude_code": "claude_favorites"}
+
+    def favorites_for(self, provider: str) -> list[str]:
+        field = self._FAV_FIELDS.get(provider)
+        if not field:
+            return []
+        return list(getattr(self.store.settings, field, None) or [])
+
+    def set_favorite(self, provider: str, model_id: str, on: bool) -> tuple[bool, str]:
+        field = self._FAV_FIELDS.get(provider)
+        if not field:
+            return False, "Unknown provider."
+        model_id = str(model_id or "").strip()
+        if not model_id:
+            return False, "Choose a model or enter its ID."
+        favs = self.favorites_for(provider)
+        if on:
+            if model_id not in favs:
+                favs.append(model_id)
+        else:
+            favs = [m for m in favs if m != model_id]
+        self.store.update(**{field: favs})
+        with self._models_lock:
+            self._models_rev[provider] = self._models_rev.get(provider, 0) + 1
+        return True, (f"Added {model_id} to favorites." if on else f"Removed {model_id} from favorites.")
+
+    def models_revision(self, provider: str) -> int:
+        with self._models_lock:
+            return self._models_rev.get(provider, 0)
+
+    def _load_known_models(self) -> dict:
+        try:
+            raw = json.loads(self._known_models_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_known_models(self, data: dict) -> None:
+        try:
+            self._known_models_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._known_models_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._known_models_path)
+        except OSError as e:
+            log.warning("could not save known_models.json: %s", e)
+
+    def _record_known_models(self, provider: str, models: list[dict]) -> list[dict]:
+        if not models:
+            return []
+        now = time.time()
+        with self._models_lock:
+            data = self._load_known_models()
+            entry = data.get(provider)
+            if not isinstance(entry, dict) or not entry.get("initialized"):
+                seen = {m["id"]: 0 for m in models if m.get("id")}
+                data[provider] = {"initialized": True, "seen": seen}
+                self._save_known_models(data)
+                return []
+            seen = entry.setdefault("seen", {})
+            if not isinstance(seen, dict):
+                seen = {}
+                entry["seen"] = seen
+            newly = []
+            for m in models:
+                mid = m.get("id")
+                if mid and mid not in seen:
+                    seen[mid] = now
+                    newly.append(m)
+            if newly:
+                self._save_known_models(data)
+        if newly:
+            shown = ", ".join(m.get("name") or m["id"] for m in newly[:4])
+            more = f" and {len(newly) - 4} more" if len(newly) > 4 else ""
+            activity.info("New %s model%s available: %s%s", PROVIDER_NAMES.get(provider, provider),
+                          "s" if len(newly) > 1 else "", shown, more)
+        return newly
+
+    def _new_model_ids(self, provider: str) -> set[str]:
+        now = time.time()
+        data = self._load_known_models()
+        entry = data.get(provider)
+        if not isinstance(entry, dict):
+            return set()
+        seen = entry.get("seen")
+        if not isinstance(seen, dict):
+            return set()
+        return {mid for mid, ts in seen.items()
+                if isinstance(ts, (int, float)) and ts > 0 and now - ts < NEW_MODEL_DAYS * 86400}
+
+    @staticmethod
+    def _openrouter_price(m: dict | None, free_note: str | None) -> str | None:
+        if not m:
+            return None
+        if is_free(m["id"]):
+            return free_note
+        if m.get("in") is not None and m.get("out") is not None:
+            return f"${m['in']:.2f} / ${m['out']:.2f} per 1M tokens"
+        if "in" in m and m.get("in") is None:
+            return "Dynamic pricing"
+        return None
+
     def model_choices(self, provider: str) -> list[dict]:
         """The models offered in the app window for a provider: {"id", "name", "price"} (price: OpenRouter only).
         May ask the provider for its model list: call it off the Tk thread."""
         s = self.store.settings
         if provider == "claude_code":
-            return [{"id": m["id"], "name": m["name"], "price": None} for m in claude_code.CLAUDE_MODELS]
+            available = {m["id"]: m for m in self.claude_models()}
+            if not available:
+                available = {m["id"]: m for m in claude_code.CLAUDE_MODELS}
+            aliases = {m.get("alias") for m in available.values() if m.get("alias")}
+            ordered = []
+            for fav in self.favorites_for("claude_code"):
+                if fav in available and fav not in ordered:
+                    ordered.append(fav)
+            for mid in available:
+                if mid not in ordered:
+                    ordered.append(mid)
+            if s.claude_model and s.claude_model not in ordered and s.claude_model not in aliases:
+                ordered.append(s.claude_model)
+            return [{"id": mid, "name": (available.get(mid) or {}).get("name") or self.claude_model_name(mid),
+                     "price": None} for mid in ordered]
         if provider == "gemini":
             return [dict(m, price=None) for m in self.gemini_status()["models"]]
         by_id = {m["id"]: m for m in self.models()} if config.read_key("openrouter") else {}
-        ids = [s.model] + [f for f in s.favorites if f != s.model][:9]
+        ids = [s.model] + [f for f in s.favorites if f != s.model]
         ids += [f for f in self.free_models(by_id) if f not in ids]
         free_note = self.free_note() if any(is_free(mid) for mid in ids) else None
         out = []
         for mid in ids:
             m = by_id.get(mid)
-            if is_free(mid):
-                price = free_note
-            else:
-                price = f"${m['in']:.2f} / ${m['out']:.2f} per 1M tokens" if m and m.get("in") is not None else None
+            price = free_note if is_free(mid) else self._openrouter_price(m, free_note)
             out.append({"id": mid, "name": mid, "price": price})
         return out
+
+    def model_catalog(self, provider: str, fresh: bool = False) -> dict:
+        """Full live catalog for the Browse models dialog."""
+        s = self.store.settings
+        favs = set(self.favorites_for(provider))
+        new_ids = self._new_model_ids(provider)
+        items: list[dict] = []
+        updated_at: float | None = None
+        live = False
+
+        if provider == "claude_code":
+            rows = self.claude_models(fresh=fresh)
+            if self._claude_models:
+                _, ts, live = self._claude_models
+                updated_at = ts if live else None
+            if not rows:
+                rows = list(claude_code.CLAUDE_MODELS)
+            by_id = {m["id"]: m for m in rows}
+            aliases = {m.get("alias") for m in by_id.values() if m.get("alias")}
+            ordered = list(by_id.keys())
+            if s.claude_model and s.claude_model not in by_id and s.claude_model not in aliases:
+                ordered.insert(0, s.claude_model)
+            for mid in ordered:
+                m = by_id.get(mid) or {}
+                name = m.get("name") or self.claude_model_name(mid)
+                items.append({
+                    "id": mid,
+                    "name": name,
+                    "dropdown_name": name,
+                    "price": "Subscription",
+                    "in": None,
+                    "out": None,
+                    "ctx": m.get("ctx"),
+                    "image": bool(m.get("image", True)),
+                    "tools": bool(m.get("tools", True)),
+                    "free": False,
+                    "favorite": mid in favs,
+                    "new": mid in new_ids,
+                    "created": float(m.get("created") or 0),
+                    "description": str(m.get("description") or "").strip(),
+                })
+        elif provider == "gemini":
+            key = config.read_key("gemini")
+            rows = self.gemini_models(fresh=fresh) if key else []
+            if self._gemini_models and rows:
+                updated_at, live = self._gemini_models[1], True
+            by_id = {m["id"]: m for m in rows}
+            all_ids = set(by_id)
+            if s.gemini_model:
+                all_ids.add(s.gemini_model)
+            for fav in self.favorites_for("gemini"):
+                if fav in by_id or fav.endswith("-latest") or not by_id:
+                    all_ids.add(fav)
+            majors = [v[0] for mid in by_id if (v := gemini.version_tuple(mid))]
+            max_major = max(majors) if majors else 4
+            ordered = sorted(all_ids, key=lambda mid: gemini.sort_key(mid, max_major))
+            raw_names = _disambiguate_choices([
+                {"id": mid, "name": (by_id.get(mid) or {}).get("name") or mid}
+                for mid in ordered
+            ])
+            drop_map = {x["id"]: x["name"] for x in raw_names}
+            for mid in ordered:
+                m = by_id.get(mid) or {}
+                items.append({
+                    "id": mid,
+                    "name": m.get("name") or mid,
+                    "dropdown_name": drop_map[mid],
+                    "price": "API",
+                    "in": None,
+                    "out": None,
+                    "ctx": m.get("ctx"),
+                    "image": bool(m.get("image", True)),
+                    "tools": bool(m.get("tools", True)),
+                    "free": False,
+                    "favorite": mid in favs,
+                    "new": mid in new_ids,
+                    "created": float(m.get("created") or 0),
+                    "description": str(m.get("description") or "").strip(),
+                })
+        else:
+            key = config.read_key("openrouter")
+            rows = self.models(fresh=fresh) if key else []
+            if self._models and rows:
+                updated_at, live = self._models[1], True
+            by_id = {m["id"]: m for m in rows if m.get("text", True) and not m.get("batch")}
+            ordered = list(by_id.keys())
+            if s.model and s.model not in by_id:
+                ordered.append(s.model)
+            if not by_id:
+                for mid in self.favorites_for("openrouter"):
+                    if mid and mid not in ordered:
+                        ordered.append(mid)
+            free_note = self.free_note() if any(is_free(mid) for mid in ordered) else None
+            for mid in ordered:
+                m = by_id.get(mid)
+                price = free_note if is_free(mid) else self._openrouter_price(m, free_note)
+                info = m or {}
+                items.append({
+                    "id": mid,
+                    "name": info.get("name") or mid,
+                    "dropdown_name": mid,
+                    "price": price,
+                    "in": info.get("in"),
+                    "out": info.get("out"),
+                    "ctx": info.get("ctx"),
+                    "image": bool(info.get("image", False)),
+                    "tools": bool(info.get("tools", False)),
+                    "free": bool(is_free(mid) or info.get("free", False)),
+                    "favorite": mid in favs,
+                    "new": mid in new_ids,
+                    "created": float(info.get("created") or 0),
+                    "description": str(info.get("description") or "").strip(),
+                })
+
+        return {
+            "provider": provider,
+            "models": items,
+            "updated_at": updated_at,
+            "live": live,
+            "new_ids": sorted(new_ids),
+            "error": self._models_error.get(provider),
+        }
+
+    def refresh_models(self, provider: str | None = None) -> dict:
+        """Force a live refresh of the provider's model list and return the updated catalog plus ``newly_detected``."""
+        provider = provider or self.store.settings.provider
+        what = {"openrouter": "models", "gemini": "gemini_models", "claude_code": "claude_models"}.get(provider)
+        if not what:
+            raise ValueError(f"Unknown provider: {provider}")
+        newly = self._refresh(what)
+        cat = self.model_catalog(provider, fresh=False)
+        cat["newly_detected"] = [m["id"] for m in newly]
+        return cat
+
+    def refresh_models_if_due(self, provider: str | None = None) -> None:
+        provider = provider or self.store.settings.provider
+        entry = {"openrouter": self._models, "gemini": self._gemini_models, "claude_code": self._claude_models}.get(provider)
+        what = {"openrouter": "models", "gemini": "gemini_models", "claude_code": "claude_models"}.get(provider)
+        if not what:
+            return
+        if entry is None or time.time() - entry[1] > MODEL_CACHE_TTL_S:
+            self._refresh(what)
 
     @staticmethod
     def free_models(by_id: dict[str, dict]) -> list[str]:
@@ -1137,7 +1431,7 @@ class Service:
         if not by_id:
             return FREE_MODELS + [FREE_ROUTER]
         usable = [mid for mid, m in by_id.items() if is_free(mid) and m.get("free", True) and m.get("tools", True)
-                  and m.get("text", True)]
+                  and m.get("text", True) and not m.get("batch")]
         known = [mid for mid in FREE_MODELS if mid in usable]
         return known + [mid for mid in usable if mid not in known and mid != FREE_ROUTER] + \
             [mid for mid in usable if mid == FREE_ROUTER]
@@ -1168,21 +1462,53 @@ class Service:
             self._balance = self._models = self._key_info = None
         else:
             self._gemini_models = None
+        with self._models_lock:
+            self._models_error[provider] = None
+            self._models_rev[provider] = self._models_rev.get(provider, 0) + 1
         if use:
             self.store.update(provider=provider)
         activity.info("%s key saved%s%s", name, where, " · AI provider: " + name if use else "")
         return True, f"Key saved{where}." + (f" Using {name}." if use else "")
 
     # ---------------------------------------------------------------- status
-    def _refresh(self, what: str) -> None:
+    def _refresh(self, what: str) -> list[dict]:
+        if what == "claude_models":
+            info = claude_code.detect_cached() if claude_code._detect_cache is not None else claude_code.detect()
+            if info and info.get("path"):
+                models = claude_code.list_models(info["path"])
+                if models:
+                    with self._models_lock:
+                        self._claude_models = (models, time.time(), True)
+                        self._models_error["claude_code"] = None
+                        self._models_rev["claude_code"] += 1
+                    return self._record_known_models("claude_code", models)
+                err = "Could not read models from Claude Code; showing built-in list."
+            else:
+                err = "Claude Code is not installed."
+            with self._models_lock:
+                self._models_error["claude_code"] = err
+                if not (self._claude_models and self._claude_models[2]):
+                    self._claude_models = (list(claude_code.CLAUDE_MODELS), time.time() - 3300, False)
+            return []
         key = config.read_key("gemini" if what == "gemini_models" else "openrouter")
         if not key:
-            return
+            return []
         try:
             if what == "gemini_models":
-                self._gemini_models = (self.gemini_factory(key).models(), time.time())
+                rows = self.gemini_factory(key).models()
+                with self._models_lock:
+                    self._gemini_models = (rows, time.time())
+                    self._models_error["gemini"] = None
+                    self._models_rev["gemini"] += 1
+                return self._record_known_models("gemini", rows) if rows else []
             elif what == "models":
-                self._models = (self.client_factory(key).models(), time.time())
+                rows = self.client_factory(key).models()
+                with self._models_lock:
+                    self._models = (rows, time.time())
+                    self._models_error["openrouter"] = None
+                    self._models_rev["openrouter"] += 1
+                interactive = [m for m in rows if m.get("text", True) and not m.get("batch")]
+                return self._record_known_models("openrouter", interactive) if interactive else []
             elif what == "key":
                 self._key_info = (self.client_factory(key).key_info(), time.time())
             else:
@@ -1190,10 +1516,17 @@ class Service:
         except Exception as e:
             # the free requests left are only shown: without them the window says what the limit is
             (log.info if what == "key" else log.warning)("%s refresh failed: %s", what, e)
-            if what == "gemini_models" and self._gemini_models is None:
-                self._gemini_models = ([], time.time() - 3300)  # do not block every status; retry in 5 minutes
+            if what == "gemini_models":
+                with self._models_lock:
+                    self._models_error["gemini"] = str(e)[:160]
+                    if not (self._gemini_models and self._gemini_models[0]):
+                        self._gemini_models = ([], time.time() - 3300)  # do not block every status; retry in 5 minutes
+            elif what == "models":
+                with self._models_lock:
+                    self._models_error["openrouter"] = str(e)[:160]
             if what == "key" and self._key_info is None:
                 self._key_info = ({}, time.time())  # not known; asked again in the background after a minute
+        return []
 
     def _refresh_later(self, what: str) -> None:
         """Refresh a cached value in the background so replies never wait on the network."""
@@ -1209,29 +1542,60 @@ class Service:
                 setattr(self, flag, False)
         threading.Thread(target=run, daemon=True).start()
 
-    def models(self) -> list[dict]:
-        if self._models is None:
-            self._refresh("models")  # first use: nothing cached yet
-        elif time.time() - self._models[1] > 3600:
+    def models(self, fresh: bool = False) -> list[dict]:
+        if fresh or self._models is None:
+            self._refresh("models")  # first use or forced refresh
+        elif time.time() - self._models[1] > MODEL_CACHE_TTL_S:
             self._refresh_later("models")
         return self._models[0] if self._models else []
 
-    def gemini_models(self) -> list[dict]:
-        if self._gemini_models is None:
-            self._refresh("gemini_models")  # first use: nothing cached yet
-        elif time.time() - self._gemini_models[1] > 3600:
+    def gemini_models(self, fresh: bool = False) -> list[dict]:
+        if fresh or self._gemini_models is None:
+            self._refresh("gemini_models")  # first use or forced refresh
+        elif time.time() - self._gemini_models[1] > MODEL_CACHE_TTL_S:
             self._refresh_later("gemini_models")
         return self._gemini_models[0] if self._gemini_models else []
+
+    def claude_models(self, fresh: bool = False) -> list[dict]:
+        if fresh or self._claude_models is None:
+            self._refresh("claude_models")
+        elif time.time() - self._claude_models[1] > MODEL_CACHE_TTL_S:
+            self._refresh_later("claude_models")
+        return self._claude_models[0] if self._claude_models else []
 
     def gemini_status(self) -> dict:
         s = self.store.settings
         key = config.read_key("gemini")
         available = {m["id"]: m for m in self.gemini_models()} if key else {}
-        ids = [s.gemini_model] + [m for m in gemini.FAVORITE_MODELS if m != s.gemini_model]
-        if available:  # aliases (…-latest) are not listed by the API but work
-            ids = [m for m in ids if m in available or m.endswith("-latest") or m == s.gemini_model]
-        return {"hasKey": bool(key), "keyMask": config.mask_key(key), "model": s.gemini_model,
-                "models": [{"id": m, "name": (available.get(m) or {}).get("name") or m} for m in ids[:8]]}
+        favs = self.favorites_for("gemini")
+        ids: list[str] = []
+
+        def add(mid: str) -> None:
+            if mid and mid not in ids:
+                ids.append(mid)
+
+        add(s.gemini_model)
+        for fav in favs:
+            if not available or fav in available or fav.endswith("-latest"):
+                add(fav)
+        if available:
+            majors = [v[0] for mid in available if (v := gemini.version_tuple(mid))]
+            max_major = max(majors) if majors else 4
+            ordered = sorted(available.keys(), key=lambda mid: gemini.sort_key(mid, max_major))
+            for mid in ordered:
+                if not gemini.is_snapshot(mid):
+                    add(mid)
+            if len(ids) < 15:
+                for mid in ordered:
+                    if gemini.is_snapshot(mid):
+                        add(mid)
+                        if len(ids) >= 15:
+                            break
+        items = _disambiguate_choices([
+            {"id": m, "name": (available.get(m) or {}).get("name") or m}
+            for m in ids
+        ])
+        return {"hasKey": bool(key), "keyMask": config.mask_key(key), "model": s.gemini_model, "models": items}
 
     def balance(self, fresh: bool = False) -> float | None:
         if self._balance is None or fresh:
@@ -3556,7 +3920,7 @@ class Service:
                      **ctx.long_route_payload(),
                      **({"notOffered": ctx.not_offered} if ctx.not_offered else {}),
                      "sources": ctx.used_sources(text), "actions": ctx.actions,
-                     "model": model_name(model),
+                     "model": self.claude_model_name(model),
                      "costNote": "Claude subscription", "secs": round(time.monotonic() - started, 1),
                      "status": self.status()})
         self.on_event(f"Last answer: Claude Code {model}")

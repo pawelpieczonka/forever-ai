@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import threading
 from typing import Any, Generator, Iterator
 
@@ -28,15 +29,17 @@ UNAVAILABLE_STATUSES = (404, 429, 500, 503, 504)
 # in 1-3 s; a model that serves answers the probe in about a second.
 CHECK_AFTER_S = 10.0
 PROBE_TIMEOUT_S = 8.0
-FAVORITE_MODELS = ["gemini-flash-latest", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite",
-                   "gemini-flash-lite-latest", "gemini-4-argon"]
+FAVORITE_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"]
 KEY_URL = "https://aistudio.google.com/apikey"
 # Gemini counts its thinking against the output limit; without room for it a short limit ends answers early
 THINKING_ALLOWANCE = 4096
 # Gemini 3+ requires the thought signature of a function call to come back with it; this documented placeholder
 # skips the check when a response carried none
 SKIP_SIGNATURE = "skip_thought_signature_validator"
-_NOT_CHAT = ("embedding", "tts", "image", "live", "audio", "transcribe", "aqa", "banana", "robotics", "computer-use")
+_NOT_CHAT = ("embedding", "tts", "image", "live", "audio", "transcribe", "aqa", "banana", "robotics", "computer-use",
+             "deep-research")
+_SNAPSHOT_RE = re.compile(r"(?:-\d{3}$|-\d{2}-\d{4}$|-\d{4}$|-\d{2}-\d{2}$|-exp(?:-|$)|-preview-\d)")
+_VERSION_RE = re.compile(r"^gemini-(\d+)(?:\.(\d+))?(?:-|$)")
 
 WEB_SEARCH_TOOL = {
     "type": "function",
@@ -72,6 +75,33 @@ def friendly_error(status: int, message: str) -> str:
 
 def is_chat_model(model_id: str) -> bool:
     return model_id.startswith("gemini") and not any(word in model_id for word in _NOT_CHAT)
+
+
+def is_snapshot(model_id: str) -> bool:
+    return bool(_SNAPSHOT_RE.search(model_id))
+
+
+def version_tuple(model_id: str) -> tuple[int, int] | None:
+    m = _VERSION_RE.match(model_id)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2) or 0)
+
+
+def sort_key(model_id: str, max_major: int = 4) -> tuple:
+    """Order Gemini models: clean non-snapshots first, ``-latest`` aliases first among clean models, newer
+    generations first, unversioned named models alongside ``max_major``, previews after stable, then ID."""
+    snap = 1 if is_snapshot(model_id) else 0
+    is_alias = 0 if model_id.endswith("-latest") else 1
+    ver = version_tuple(model_id)
+    if ver is not None:
+        gen = (-ver[0], -ver[1], 0)
+    elif is_alias == 0:
+        gen = (0, 0, 0)
+    else:
+        gen = (-max_major, 0, 1)
+    is_preview = 1 if "-preview" in model_id else 0
+    return (snap, is_alias, gen, is_preview, model_id)
 
 
 class Gemini:
@@ -114,6 +144,8 @@ class Gemini:
                 if "generateContent" not in (m.get("supportedGenerationMethods") or []) or not is_chat_model(mid):
                     continue
                 out.append({"id": mid, "name": m.get("displayName") or mid, "ctx": m.get("inputTokenLimit"),
+                            "out_ctx": m.get("outputTokenLimit"),
+                            "description": str(m.get("description") or "").strip(),
                             "image": True, "tools": True})
             token = data.get("nextPageToken")
             if not token:

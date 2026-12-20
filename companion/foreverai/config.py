@@ -14,6 +14,7 @@ from dotenv import dotenv_values
 
 from . import keystore
 from .gemini import DEFAULT_MODEL as GEMINI_DEFAULT_MODEL
+from .gemini import FAVORITE_MODELS as GEMINI_FAVORITE_MODELS
 from .osutil import WINDOWS, ci_join
 
 log = logging.getLogger("foreverai")
@@ -149,7 +150,9 @@ class Settings:
     max_answer_tokens: int = 1800
     provider: str = "openrouter"  # openrouter | claude_code | gemini
     gemini_model: str = GEMINI_DEFAULT_MODEL
+    gemini_favorites: list[str] = field(default_factory=lambda: list(GEMINI_FAVORITE_MODELS))
     claude_model: str = "claude-haiku-5-5"
+    claude_favorites: list[str] = field(default_factory=list)
     claude_effort: str = "high"
     # the model that answers the add-on's own updates of a route, per provider; none: the model of questions
     route_model: dict = field(default_factory=dict)

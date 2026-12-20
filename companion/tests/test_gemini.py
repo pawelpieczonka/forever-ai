@@ -463,3 +463,100 @@ def test_check_providers_prefers_claude_code_on_request(tmp_path, monkeypatch):
     assert app.Companion.check_providers(comp) == "gemini" and store.settings.provider == "gemini"
     assert app.Companion.check_providers(comp, prefer_claude=True) == "claude_code"
     assert store.settings.provider == "claude_code" and not comp.needs_key
+
+
+def test_gemini_models_metadata_excludes_deep_research_and_sorts():
+    def handler(request: httpx.Request):
+        return httpx.Response(200, json={"models": [
+            {"name": "models/gemini-4-argon", "displayName": "Gemini 4 Argon", "description": "Efficient reasoning",
+             "inputTokenLimit": 1048576, "outputTokenLimit": 65536, "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-carbon", "displayName": "Gemini 4 Carbon", "description": "Strongest reasoning",
+             "inputTokenLimit": 1048576, "outputTokenLimit": 65536, "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-neon", "displayName": "Gemini 4 Neon",
+             "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-4-hydrogen", "displayName": "Gemini 4 Hydrogen",
+             "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-helium", "displayName": "Gemini Helium",
+             "supportedGenerationMethods": ["generateContent"]},
+            {"name": "models/gemini-deep-research-pro", "displayName": "Deep Research",
+             "supportedGenerationMethods": ["generateContent"]},
+        ]})
+
+    rows = _client(handler).models()
+    by_id = {m["id"]: m for m in rows}
+    assert "gemini-deep-research-pro" not in by_id
+    assert by_id["gemini-4-carbon"]["description"] == "Strongest reasoning"
+    assert by_id["gemini-4-carbon"]["out_ctx"] == 65536
+
+    ids = [
+        "gemini-2.5-pro",
+        "gemini-4-carbon-001",
+        "gemini-3.8-flash",
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-flash-lite-latest",
+        "gemini-flash-latest",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.5-flash-exp",
+        "gemini-4-neon-preview",
+    ]
+    ordered = sorted(ids, key=lambda mid: gemini.sort_key(mid, max_major=4))
+    assert ordered[:2] == ["gemini-flash-latest", "gemini-flash-lite-latest"]
+    assert ordered[2:6] == ["gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon"]
+    assert ordered[6] == "gemini-4-neon-preview"
+    assert ordered[7] == "gemini-helium"
+    assert ordered[8] == "gemini-3.8-flash"
+    assert ordered[9] == "gemini-2.5-pro"
+    assert ordered[10:] == ["gemini-4-carbon-001", "gemini-3.5-flash-exp"]
+
+
+def test_gemini_live_models_not_truncated_and_disambiguated(env, monkeypatch):  # noqa: F811
+    svc, _, _ = env
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTEST0000000000000000000xyz")
+    live = {
+        "rows": [
+            {"id": "gemini-4-argon", "name": "Gemini 4 Argon", "ctx": 1048576, "description": "Argon", "image": True, "tools": True},
+            {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "ctx": 1048576, "description": "Carbon", "image": True, "tools": True},
+            {"id": "gemini-4-carbon-001", "name": "Gemini 4 Carbon", "ctx": 1048576, "description": "Pinned", "image": True, "tools": True},
+            {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "ctx": 1048576, "description": "Neon", "image": True, "tools": True},
+            {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen", "ctx": 1048576, "description": "Hydrogen", "image": True, "tools": True},
+            {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "ctx": 1048576, "image": True, "tools": True},
+            {"id": "gemini-3.6-flash", "name": "Gemini 3.6 Flash", "ctx": 1048576, "image": True, "tools": True},
+            {"id": "gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash-Lite", "ctx": 1048576, "image": True, "tools": True},
+            {"id": "gemini-2.5-pro", "name": "Gemini 2.5 Pro", "ctx": 1048576, "image": True, "tools": True},
+            {"id": "gemini-helium", "name": "Gemini Helium", "ctx": 1048576, "image": True, "tools": True},
+        ],
+        "calls": 0,
+    }
+
+    class LiveGemini(FakeGemini):
+        def models(self):
+            live["calls"] += 1
+            return list(live["rows"])
+
+    svc.gemini_factory = LiveGemini
+    svc.store.update(provider="gemini", gemini_model="gemini-flash-latest")
+    choices = svc.model_choices("gemini")
+    choice_ids = [c["id"] for c in choices]
+    for expected in ("gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-2.5-pro"):
+        assert expected in choice_ids
+    # duplicate displayName disambiguated so combobox lookup stays unique
+    names = {c["id"]: c["name"] for c in choices}
+    assert names["gemini-4-carbon"] == "Gemini 4 Carbon (gemini-4-carbon)"
+    assert names["gemini-4-carbon-001"] == "Gemini 4 Carbon (gemini-4-carbon-001)"
+    assert len(set(names.values())) == len(names)
+    # full catalog carries description and ctx
+    cat = svc.model_catalog("gemini")
+    assert cat["live"] is True
+    by_id = {m["id"]: m for m in cat["models"]}
+    assert by_id["gemini-4-neon"]["description"] == "Neon" and by_id["gemini-4-neon"]["ctx"] == 1048576
+
+    # typing a brand-new model ID refreshes a cache older than 60s before rejecting
+    live["rows"].append({"id": "gemini-5-nova", "name": "Gemini 5 Nova", "ctx": 2097152, "image": True, "tools": True})
+    svc._gemini_models = (svc._gemini_models[0], time.time() - 120)
+    calls_before = live["calls"]
+    assert svc.set_model("gemini-5-nova") == (True, "Gemini model: gemini-5-nova")
+    assert live["calls"] == calls_before + 1
+    assert svc.store.settings.gemini_model == "gemini-5-nova"

@@ -315,14 +315,13 @@ class AppWindow:
                 ai = f"Google Gemini · {s.gemini_model}"
             elif s.provider == "claude_code":
                 info = claude_code.detect_cached() if claude_code._detect_cache else None
-                names = {m["id"]: m["name"] for m in claude_code.CLAUDE_MODELS}
                 if info and info.get("loggedIn"):
                     who = f"Claude Code {info.get('version') or ''} ({info.get('subscription') or 'signed in'})"
                 elif info:
                     who = "Claude Code — not signed in (claude auth login)"
                 else:
                     who = "Claude Code — checking" if claude_code._detect_cache is None else "Claude Code — not found"
-                ai = f"{who} · {names.get(s.claude_model, s.claude_model)} · thinking {s.claude_effort}"
+                ai = f"{who} · {c.service.claude_model_name(s.claude_model)} · thinking {s.claude_effort}"
             else:
                 bal = c.service._balance[0] if c.service._balance else None
                 left = c.service.free_requests(cached=True) if is_free(s.model) else None
@@ -366,6 +365,40 @@ class AppWindow:
         self.root.mainloop()
 
 
+def _format_ctx(ctx: int | None) -> str:
+    if not isinstance(ctx, (int, float)) or ctx <= 0:
+        return "—"
+    if ctx >= 1_000_000:
+        return f"{ctx / 1_000_000:.1f}M".replace(".0M", "M")
+    if ctx >= 1000:
+        return f"{round(ctx / 1000)}k"
+    return str(int(ctx))
+
+
+def _format_caps(model: dict) -> str:
+    parts = []
+    if model.get("image"):
+        parts.append("Img")
+    if model.get("tools"):
+        parts.append("Tools")
+    return " · ".join(parts) if parts else "Text"
+
+
+def _format_price_short(model: dict, provider: str) -> str:
+    if provider == "gemini":
+        return "API"
+    if provider == "claude_code":
+        return "Subscription"
+    if model.get("free"):
+        return "Free"
+    pin, pout = model.get("in"), model.get("out")
+    if pin is not None and pout is not None:
+        return f"${pin:.2f} / ${pout:.2f}"
+    if model.get("price") == "Dynamic pricing":
+        return "Dynamic"
+    return "—"
+
+
 class AISettings:
     """Provider, model, thinking level (Claude Code) and web search. Changes apply at once; a provider without a key
     (or a Claude Code that is not signed in) opens Keys & sign-in. These settings used to be in the game, where each
@@ -384,9 +417,12 @@ class AISettings:
         self.ask_key = ask_key
         self.comp = None
         self.busy = False
+        self._refreshing = False
+        self._browser: ModelBrowserDialog | None = None
         self.results: queue.Queue = queue.Queue()
         self.choices: list[dict] = []
         self._choices_for = None  # (provider, has key) the model list was made for
+        self._choices_rev = -1
         self._msg_until = 0.0
         f = self.frame = tk.Frame(parent, bg=PANEL)
         f.columnconfigure(2, weight=1)
@@ -397,22 +433,29 @@ class AISettings:
         self.effort = ttk.Combobox(f, state="readonly", width=14, values=[n for _, n in self.efforts])
         self.search = ttk.Combobox(f, state="readonly", width=14, values=[n for _, n in self.SEARCH])
         self.labels = {}
-        for i, (text, box) in enumerate((("Provider", self.provider), ("Model", self.model),
-                                         ("Route updates", self.route),
-                                         ("Thinking", self.effort), ("Web search", self.search))):
+        rows = ((0, "Provider", self.provider), (1, "Model", self.model),
+                (3, "Route updates", self.route), (4, "Thinking", self.effort), (5, "Web search", self.search))
+        for r, text, box in rows:
             lbl = tk.Label(f, text=text, bg=PANEL, fg=DIM, font=(UI, 9), anchor="w")
-            lbl.grid(row=i, column=0, sticky="w", padx=(10, 12), pady=4)
-            box.grid(row=i, column=1, sticky="w", pady=4)
+            lbl.grid(row=r, column=0, sticky="w", padx=(10, 12), pady=4)
+            box.grid(row=r, column=1, sticky="w", pady=4)
             self.labels[box] = lbl
         self.keys_btn = ttk.Button(f, text="Keys & sign-in…", command=lambda: self.ask_key())
         self.keys_btn.grid(row=0, column=2, sticky="w", padx=8)
-        self.note = tk.Label(f, text="", bg=PANEL, fg=DIM, font=(UI, 9), anchor="w", justify="left", wraplength=230)
-        self.note.grid(row=1, column=2, sticky="w", padx=8)
+        model_btns = tk.Frame(f, bg=PANEL)
+        model_btns.grid(row=1, column=2, sticky="w", padx=8)
+        self.browse_btn = ttk.Button(model_btns, text="Browse…", command=self._open_browser)
+        self.browse_btn.pack(side="left")
+        self.refresh_btn = ttk.Button(model_btns, text="Refresh", command=self._refresh_models)
+        self.refresh_btn.pack(side="left", padx=(6, 0))
+        self.note = tk.Label(f, text="", bg=PANEL, fg=DIM, font=(UI, 9), anchor="w", justify="left", wraplength=460)
+        self.note.grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 2))
+        self.note.grid_remove()
         self.msg = tk.Label(f, text="", bg=PANEL, fg=DIM, font=(UI, 9), anchor="w", justify="left", wraplength=560)
-        self.msg.grid(row=5, column=0, columnspan=3, sticky="we", padx=10, pady=(0, 6))
+        self.msg.grid(row=6, column=0, columnspan=3, sticky="we", padx=10, pady=(0, 6))
         # in the line of the model for route updates: their thinking level (Claude Code), then what the line is for
         beside = tk.Frame(f, bg=PANEL)
-        beside.grid(row=2, column=2, sticky="w", padx=8)
+        beside.grid(row=3, column=2, sticky="w", padx=8)
         self.route_effort = ttk.Combobox(beside, state="readonly", width=14,
                                          values=[self.SAME_EFFORT] + [n for _, n in self.efforts])
         self.route_note = tk.Label(beside, text="the route's own updates in the game", bg=PANEL, fg=DIM, font=(UI, 9),
@@ -450,6 +493,8 @@ class AISettings:
             box.configure(state="readonly" if on else "disabled")
         claude = bool(self.comp) and self._settings().provider == "claude_code"
         self.model.configure(state=("readonly" if claude else "normal") if on else "disabled")
+        self.browse_btn.state(["!disabled"] if on else ["disabled"])
+        self.refresh_btn.state(["!disabled"] if (on and not self._refreshing) else ["disabled"])
 
     def sync(self) -> None:
         """Show the saved settings (also after a change elsewhere, e.g. a key saved in Keys & sign-in)."""
@@ -461,11 +506,13 @@ class AISettings:
             self.provider.set(names.get(s.provider, s.provider))
             self._set_enabled(True)
         # the key is looked up while there is none (it may be saved any moment), not every refresh
-        if not self._choices_for or self._choices_for[0] != s.provider or not self._choices_for[1]:
-            has_key = s.provider == "claude_code" or bool(config.read_key(s.provider))
-            if self._choices_for != (s.provider, has_key):  # the list with prices needs the key
-                self._choices_for = (s.provider, has_key)
-                self._load_choices(s.provider)
+        rev = self.comp.service.models_revision(s.provider)
+        need_key_check = (not self._choices_for or self._choices_for[0] != s.provider or not self._choices_for[1])
+        has_key = (s.provider == "claude_code" or bool(config.read_key(s.provider))) if need_key_check else self._choices_for[1]
+        if self._choices_for != (s.provider, has_key) or rev != self._choices_rev:
+            self._choices_for = (s.provider, has_key)
+            self._choices_rev = rev
+            self._load_choices(s.provider)
         if not self._editing():
             self._show_model()
         self._show_route()
@@ -502,11 +549,18 @@ class AISettings:
                     "(no per-token cost).")
         return ""
 
+    def _set_note(self, text: str) -> None:
+        self.note.configure(text=text)
+        if text:
+            self.note.grid()
+        else:
+            self.note.grid_remove()
+
     def _show_model(self) -> None:
         mid = self._model_id()
         choice = next((c for c in self.choices if c["id"] == mid), None)
         self.model.set(choice["name"] if choice else mid)
-        self.note.configure(text=(choice or {}).get("price") or "")
+        self._set_note((choice or {}).get("price") or "")
 
     def _show_route(self) -> None:
         s = self._settings()
@@ -530,6 +584,46 @@ class AISettings:
                 return
             self.results.put(("choices", provider, choices))
         threading.Thread(target=run, daemon=True).start()
+
+    def _refresh_models(self) -> None:
+        if not self.comp or self._refreshing:
+            return
+        provider = self._settings().provider
+        self._refreshing = True
+        self.refresh_btn.state(["disabled"])
+        self.msg.configure(text="Refreshing models…", fg=DIM)
+        self._msg_until = time.time() + self.MESSAGE_S
+        service = self.comp.service
+
+        def run():
+            try:
+                cat = service.refresh_models(provider)
+                self.results.put(("refreshed", provider, (True, cat)))
+            except Exception as e:
+                log.warning("model refresh for %s failed: %s", provider, e)
+                self.results.put(("refreshed", provider, (False, str(e)[:120])))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _open_browser(self) -> None:
+        if not self.comp:
+            return
+        provider = self._settings().provider
+        if self._browser and self._browser.alive():
+            if self._browser.provider == provider:
+                self._browser.top.lift()
+                self._browser.reload()
+                return
+            self._browser.close()
+        self._browser = ModelBrowserDialog(self.frame.winfo_toplevel(), self.comp, provider,
+                                           on_change=self._on_browser_change)
+
+    def _on_browser_change(self) -> None:
+        if not self.comp:
+            return
+        provider = self._settings().provider
+        self._choices_rev = self.comp.service.models_revision(provider)
+        self._load_choices(provider)
+        self.sync()
 
     def _message(self, text: str, ok: bool) -> None:
         self.msg.configure(text=text, fg=ACCENT if ok else WARN)
@@ -582,6 +676,34 @@ class AISettings:
                         if not self._editing():
                             self._show_model()
                     continue
+                if what == "refreshed":
+                    self._refreshing = False
+                    self.refresh_btn.state(["!disabled"] if not self.busy else ["disabled"])
+                    ok, payload = result
+                    if not ok:
+                        self._message(f"Could not refresh models: {payload}", False)
+                    else:
+                        cat = payload
+                        count = len(cat["models"])
+                        new_ids = cat.get("newly_detected") or []
+                        err = cat.get("error")
+                        if err and not cat.get("live"):
+                            self._message(f"Could not refresh models: {err}", False)
+                        elif err:
+                            self._message(f"Refresh failed, keeping cached list ({count} models): {err}", False)
+                        elif new_ids:
+                            by_id = {m["id"]: m["name"] for m in cat["models"]}
+                            shown = ", ".join(by_id.get(i, i) for i in new_ids[:3])
+                            more = f" and {len(new_ids) - 3} more" if len(new_ids) > 3 else ""
+                            self._message(f"Models refreshed ({count} available · {len(new_ids)} new: {shown}{more})", True)
+                        else:
+                            self._message(f"Models up to date ({count} available)", True)
+                        if self.comp and value == self._settings().provider:
+                            self._choices_rev = self.comp.service.models_revision(value)
+                            self._load_choices(value)
+                        if self._browser and self._browser.alive() and self._browser.provider == value:
+                            self._browser.apply_catalog(cat)
+                    continue
                 ok, text = result
                 self.busy = False
                 self._set_enabled(True)
@@ -595,6 +717,449 @@ class AISettings:
             self.frame.after(100, self._poll)
         except tk.TclError:  # the window is closed
             pass
+
+
+class ModelBrowserDialog:
+    """Searchable, filterable browser over the provider's full live model catalog with favorite toggling."""
+
+    SORTS_OR = ("Recommended", "Newest", "Price (low–high)", "Context", "Name")
+    SORTS_OTHER = ("Recommended", "Newest", "Context", "Name")
+
+    def __init__(self, root: tk.Misc, comp, provider: str, on_change=None):
+        from .service import PROVIDER_NAMES
+        self.comp = comp
+        self.provider = provider
+        self.on_change = on_change or (lambda: None)
+        self.results: queue.Queue = queue.Queue()
+        self.models: list[dict] = []
+        self._by_id: dict[str, dict] = {}
+        self._order_idx: dict[str, int] = {}
+        self._refreshing = False
+        self._applying = False
+        self._catalog_meta: dict = {"updated_at": None, "live": False, "error": None}
+
+        style = ttk.Style(root)
+        style.configure("Models.Treeview", background=PANEL, fieldbackground=PANEL, foreground=FG,
+                        borderwidth=0, lightcolor=PANEL, darkcolor=PANEL, bordercolor=PANEL,
+                        rowheight=24, font=(UI, 9))
+        style.map("Models.Treeview", background=[("selected", HOVER)], foreground=[("selected", FG)])
+        style.configure("Models.Treeview.Heading", background=FIELD, foreground=DIM, relief="flat",
+                        bordercolor=FIELD, lightcolor=FIELD, darkcolor=FIELD, font=(UI, 9), padding=(6, 4))
+        style.map("Models.Treeview.Heading", background=[("active", HOVER)])
+
+        top = self.top = tk.Toplevel(root, bg=BG)
+        label = PROVIDER_NAMES.get(provider, provider)
+        top.title(f"ForeverAI — {label} models")
+        top.transient(root)
+        top.geometry("860x560")
+        top.minsize(720, 440)
+
+        hdr = tk.Frame(top, bg=BG)
+        hdr.pack(fill="x", padx=14, pady=(12, 6))
+        title_box = tk.Frame(hdr, bg=BG)
+        title_box.pack(side="left", fill="x", expand=True)
+        tk.Label(title_box, text=f"{label} models", bg=BG, fg=ACCENT, font=(UI, 12, "bold"), anchor="w").pack(fill="x")
+        self.status_lbl = tk.Label(title_box, text="Loading models…", bg=BG, fg=DIM, font=(UI, 9), anchor="w")
+        self.status_lbl.pack(fill="x")
+        self.refresh_btn = ttk.Button(hdr, text="Refresh", command=self.refresh)
+        self.refresh_btn.pack(side="right", anchor="n")
+
+        filt = tk.Frame(top, bg=BG)
+        filt.pack(fill="x", padx=14, pady=(0, 8))
+        tk.Label(filt, text="Search", bg=BG, fg=DIM, font=(UI, 9)).pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *_: self._render())
+        self.search_entry = tk.Entry(filt, textvariable=self.search_var, bg=FIELD, fg=FG, insertbackground=FG,
+                                     relief="flat", font=(UI, 9), width=20)
+        self.search_entry.pack(side="left", padx=(6, 10), ipady=3)
+
+        self.only_fav = tk.BooleanVar(value=False)
+        self.only_free = tk.BooleanVar(value=False)
+        self.only_image = tk.BooleanVar(value=False)
+        self.only_tools = tk.BooleanVar(value=False)
+        self.only_new = tk.BooleanVar(value=False)
+        cb_opts = {"bg": BG, "fg": FG, "selectcolor": FIELD, "activebackground": BG, "activeforeground": FG,
+                   "font": (UI, 9), "highlightthickness": 0, "bd": 0}
+        for var, text, show in (
+            (self.only_fav, "Favorites", True),
+            (self.only_free, "Free", provider == "openrouter"),
+            (self.only_image, "Vision", True),
+            (self.only_tools, "Tools", True),
+            (self.only_new, "New", True),
+        ):
+            if show:
+                tk.Checkbutton(filt, text=text, variable=var, command=self._render, **cb_opts).pack(side="left", padx=(0, 6))
+
+        sorts = self.SORTS_OR if provider == "openrouter" else self.SORTS_OTHER
+        self.sort_var = tk.StringVar(value=sorts[0])
+        self.sort_combo = ttk.Combobox(filt, state="readonly", width=15, values=list(sorts), textvariable=self.sort_var)
+        self.sort_combo.pack(side="right")
+        self.sort_combo.bind("<<ComboboxSelected>>", lambda _e: self._render())
+        tk.Label(filt, text="Sort", bg=BG, fg=DIM, font=(UI, 9)).pack(side="right", padx=(6, 4))
+
+        body = tk.Frame(top, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=14)
+        cols = ("fav", "name", "id", "ctx", "caps", "price")
+        self.tree = ttk.Treeview(body, columns=cols, show="headings", selectmode="browse", style="Models.Treeview")
+        for col, heading, width, stretch, anchor in (
+            ("fav", "★", 34, False, "center"),
+            ("name", "Model", 200, True, "w"),
+            ("id", "ID", 230, True, "w"),
+            ("ctx", "Context", 72, False, "center"),
+            ("caps", "Capabilities", 96, False, "w"),
+            ("price", "Price", 120, False, "center"),
+        ):
+            self.tree.heading(col, text=heading, anchor=anchor)
+            self.tree.column(col, width=width, minwidth=min(width, 34), stretch=stretch, anchor=anchor)
+        sb = ttk.Scrollbar(body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.tree.pack(side="left", fill="both", expand=True)
+        self.tree.tag_configure("new", foreground=ACCENT)
+        self.tree.tag_configure("current", background="#243038")
+        self.tree.bind("<Button-1>", self._on_click)
+        self.tree.bind("<Double-1>", self._on_double_click)
+        self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_details())
+        self.tree.bind("<Return>", lambda _e: self._use_model("question"))
+
+        details = tk.Frame(top, bg=PANEL)
+        details.pack(fill="x", padx=14, pady=(8, 0))
+        self.details_title = tk.Label(details, text="Select a model to inspect details.", bg=PANEL, fg=FG,
+                                      font=(UI, 9, "bold"), anchor="w", justify="left")
+        self.details_title.pack(fill="x", padx=10, pady=(6, 0))
+        self.details_meta = tk.Label(details, text="", bg=PANEL, fg=DIM, font=(UI, 9), anchor="w", justify="left")
+        self.details_meta.pack(fill="x", padx=10, pady=(2, 0))
+        self.details_desc = tk.Label(details, text="", bg=PANEL, fg=DIM, font=(UI, 9), anchor="w",
+                                     justify="left", wraplength=730)
+        self.details_desc.pack(fill="x", padx=10, pady=(2, 6))
+
+        actions = tk.Frame(top, bg=BG)
+        actions.pack(fill="x", padx=14, pady=(10, 12))
+        self.fav_btn = ttk.Button(actions, text="★ Favorite", command=self._toggle_selected_favorite)
+        self.fav_btn.pack(side="left")
+        self.msg = tk.Label(actions, text="", bg=BG, fg=DIM, font=(UI, 9), anchor="w")
+        self.msg.pack(side="left", padx=10, fill="x", expand=True)
+        self.close_btn = ttk.Button(actions, text="Close", command=self.close)
+        self.close_btn.pack(side="right")
+        self.use_btn = ttk.Button(actions, text="Use for questions", command=lambda: self._use_model("question"))
+        self.use_btn.pack(side="right", padx=(0, 8))
+        self.route_btn = ttk.Button(actions, text="Use for route updates", command=lambda: self._use_model("route"))
+        self.route_btn.pack(side="right", padx=(0, 8))
+        self._set_action_buttons(False)
+
+        top.bind("<Escape>", lambda _e: self.close())
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        self.search_entry.focus_set()
+        top.after(100, self._poll)
+        self.reload()
+
+    def alive(self) -> bool:
+        try:
+            return bool(self.top.winfo_exists())
+        except tk.TclError:
+            return False
+
+    def close(self) -> None:
+        if self.alive():
+            self.top.destroy()
+
+    def _current_model_id(self) -> str:
+        s = self.comp.store.settings
+        return {"claude_code": s.claude_model, "gemini": s.gemini_model}.get(self.provider, s.model)
+
+    def _set_msg(self, text: str, ok: bool = True) -> None:
+        if self.alive():
+            self.msg.configure(text=text, fg=ACCENT if ok else WARN)
+
+    def _set_action_buttons(self, enabled: bool) -> None:
+        state = ["!disabled"] if (enabled and not self._applying) else ["disabled"]
+        for b in (self.fav_btn, self.use_btn, self.route_btn):
+            b.state(state)
+
+    def reload(self) -> None:
+        service = self.comp.service
+        provider = self.provider
+
+        def run():
+            try:
+                cat = service.model_catalog(provider, fresh=False)
+                self.results.put(("catalog", True, cat))
+            except Exception as e:
+                self.results.put(("catalog", False, str(e)[:160]))
+        threading.Thread(target=run, daemon=True).start()
+
+    def refresh(self) -> None:
+        if self._refreshing:
+            return
+        self._refreshing = True
+        self.refresh_btn.state(["disabled"])
+        self.status_lbl.configure(text="Refreshing models…", fg=DIM)
+        service = self.comp.service
+        provider = self.provider
+
+        def run():
+            try:
+                cat = service.refresh_models(provider)
+                self.results.put(("refreshed", True, cat))
+            except Exception as e:
+                self.results.put(("refreshed", False, str(e)[:160]))
+        threading.Thread(target=run, daemon=True).start()
+
+    def apply_catalog(self, cat: dict) -> None:
+        if not self.alive():
+            return
+        self.models = list(cat.get("models") or [])
+        self._by_id = {m["id"]: m for m in self.models}
+        self._order_idx = {m["id"]: i for i, m in enumerate(self.models)}
+        self._catalog_meta = {
+            "updated_at": cat.get("updated_at"),
+            "live": bool(cat.get("live")),
+            "error": cat.get("error"),
+        }
+        self._update_status_line()
+        self._render()
+
+    def _update_status_line(self) -> None:
+        total = len(self.models)
+        new_count = sum(1 for m in self.models if m.get("new"))
+        parts = [f"{total} model{'s' if total != 1 else ''}"]
+        if new_count:
+            parts.append(f"{new_count} new")
+        ts = self._catalog_meta.get("updated_at")
+        if self._catalog_meta.get("live") and ts:
+            parts.append("updated " + time.strftime("%H:%M", time.localtime(ts)))
+        elif not self._catalog_meta.get("live"):
+            parts.append("Offline fallback")
+        err = self._catalog_meta.get("error")
+        fg = WARN if (err and not self._catalog_meta.get("live")) else DIM
+        text = " · ".join(parts)
+        if err:
+            text += f" · {err[:80]}"
+        self.status_lbl.configure(text=text, fg=fg)
+
+    def _filtered_models(self) -> list[dict]:
+        terms = self.search_var.get().lower().split()
+        only_fav = self.only_fav.get()
+        only_free = self.provider == "openrouter" and self.only_free.get()
+        only_image = self.only_image.get()
+        only_tools = self.only_tools.get()
+        only_new = self.only_new.get()
+        out = []
+        for m in self.models:
+            if only_fav and not m.get("favorite"):
+                continue
+            if only_free and not m.get("free"):
+                continue
+            if only_image and not m.get("image"):
+                continue
+            if only_tools and not m.get("tools"):
+                continue
+            if only_new and not m.get("new"):
+                continue
+            if terms:
+                hay = f"{m.get('name', '')} {m.get('id', '')} {m.get('description', '')}".lower()
+                if not all(t in hay for t in terms):
+                    continue
+            out.append(m)
+        mode = self.sort_var.get()
+        if mode == "Newest":
+            out.sort(key=lambda m: (-(m.get("created") or 0), self._order_idx.get(m["id"], 0)))
+        elif mode == "Price (low–high)":
+            def price_key(m: dict) -> tuple:
+                if m.get("free"):
+                    return (0, 0.0, 0.0, m["name"].lower())
+                if m.get("in") is not None:
+                    return (1, float(m["in"]), float(m.get("out") or 0), m["name"].lower())
+                return (2, 0.0, 0.0, m["name"].lower())
+            out.sort(key=price_key)
+        elif mode == "Context":
+            out.sort(key=lambda m: (-(m.get("ctx") or -1), m["name"].lower()))
+        elif mode == "Name":
+            out.sort(key=lambda m: (m["name"].lower(), m["id"].lower()))
+        else:  # Recommended
+            out.sort(key=lambda m: (0 if m.get("favorite") else 1, 0 if m.get("new") else 1,
+                                    self._order_idx.get(m["id"], 0)))
+        return out
+
+    def _render(self) -> None:
+        if not self.alive():
+            return
+        prev = self.tree.selection()
+        prev_id = prev[0] if prev else None
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        cur_id = self._current_model_id()
+        rows = self._filtered_models()
+        for m in rows:
+            mid = m["id"]
+            tags = []
+            if m.get("new"):
+                tags.append("new")
+            if mid == cur_id:
+                tags.append("current")
+            star = "★" if m.get("favorite") else "☆"
+            display = f"{m['name']} · NEW" if m.get("new") else m["name"]
+            self.tree.insert("", "end", iid=mid, values=(
+                star,
+                display,
+                mid,
+                _format_ctx(m.get("ctx")),
+                _format_caps(m),
+                _format_price_short(m, self.provider),
+            ), tags=tuple(tags))
+        if prev_id and self.tree.exists(prev_id):
+            self.tree.selection_set(prev_id)
+        elif rows:
+            self.tree.selection_set(rows[0]["id"])
+        self._update_details()
+
+    def _selected_id(self) -> str | None:
+        sel = self.tree.selection()
+        return sel[0] if sel else None
+
+    def _update_details(self) -> None:
+        if not self.alive():
+            return
+        mid = self._selected_id()
+        m = self._by_id.get(mid) if mid else None
+        if not m:
+            self.details_title.configure(text="No matching models.")
+            self.details_meta.configure(text="")
+            self.details_desc.configure(text="")
+            self.fav_btn.configure(text="★ Favorite")
+            self._set_action_buttons(False)
+            return
+        cur_id = self._current_model_id()
+        self.details_title.configure(text=f"{m['name']}  ({m['id']})")
+        badges = []
+        if m["id"] == cur_id:
+            badges.append("Current")
+        if m.get("new"):
+            badges.append("New")
+        if m.get("favorite"):
+            badges.append("Favorite")
+        badges.append(f"Context {_format_ctx(m.get('ctx'))}")
+        badges.append(_format_caps(m))
+        badges.append(m.get("price") or _format_price_short(m, self.provider))
+        self.details_meta.configure(text=" · ".join(badges))
+        desc = " ".join(str(m.get("description") or "").split())
+        if len(desc) > 240:
+            desc = desc[:237].rstrip() + "…"
+        self.details_desc.configure(text=desc)
+        self.fav_btn.configure(text="☆ Unfavorite" if m.get("favorite") else "★ Favorite")
+        self._set_action_buttons(True)
+
+    def _on_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        row = self.tree.identify_row(event.y)
+        if region == "cell" and col == "#1" and row:
+            self._toggle_favorite(row)
+            return "break"
+        return None
+
+    def _on_double_click(self, event):
+        region = self.tree.identify_region(event.x, event.y)
+        col = self.tree.identify_column(event.x)
+        row = self.tree.identify_row(event.y)
+        if region == "cell" and col != "#1" and row:
+            self.tree.selection_set(row)
+            self._use_model("question")
+            return "break"
+        return None
+
+    def _toggle_selected_favorite(self) -> None:
+        mid = self._selected_id()
+        if mid:
+            self._toggle_favorite(mid)
+
+    def _toggle_favorite(self, mid: str) -> None:
+        m = self._by_id.get(mid)
+        if not m:
+            return
+        new_val = not bool(m.get("favorite"))
+        service = self.comp.service
+        provider = self.provider
+
+        def run():
+            try:
+                ok, text = service.set_favorite(provider, mid, new_val)
+            except Exception as e:
+                ok, text = False, str(e)[:120]
+            self.results.put(("favorite", (mid, new_val), (ok, text)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _use_model(self, target: str) -> None:
+        mid = self._selected_id()
+        if not mid or self._applying:
+            return
+        if self.provider != self.comp.store.settings.provider:
+            self._set_msg("Switch provider first in AI settings.", False)
+            return
+        self._applying = True
+        self._set_action_buttons(False)
+        self._set_msg("Applying…", True)
+        service = self.comp.service
+        method = "set_model" if target == "question" else "set_route_model"
+
+        def run():
+            try:
+                ok, text = getattr(service, method)(mid)
+            except Exception as e:
+                ok, text = False, str(e)[:120]
+            self.results.put((target, mid, (ok, text)))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _poll(self) -> None:
+        if not self.alive():
+            return
+        try:
+            while True:
+                what, *rest = self.results.get_nowait()
+                if what == "catalog":
+                    ok, payload = rest
+                    if ok:
+                        self.apply_catalog(payload)
+                    else:
+                        self.status_lbl.configure(text=f"Could not load models: {payload}", fg=WARN)
+                elif what == "refreshed":
+                    ok, payload = rest
+                    self._refreshing = False
+                    self.refresh_btn.state(["!disabled"])
+                    if ok:
+                        self.apply_catalog(payload)
+                        new_ids = payload.get("newly_detected") or []
+                        if new_ids:
+                            self._set_msg(f"Found {len(new_ids)} new model{'s' if len(new_ids) != 1 else ''}.", True)
+                        elif payload.get("error"):
+                            self._set_msg(payload["error"], False)
+                        else:
+                            self._set_msg("Models are up to date.", True)
+                        self.on_change()
+                    else:
+                        self._update_status_line()
+                        self._set_msg(f"Refresh failed: {payload}", False)
+                elif what == "favorite":
+                    (mid, new_val), (ok, text) = rest
+                    if ok and mid in self._by_id:
+                        self._by_id[mid]["favorite"] = new_val
+                        self._render()
+                        self.on_change()
+                    self._set_msg(text, ok)
+                elif what in ("question", "route"):
+                    _mid, (ok, text) = rest
+                    self._applying = False
+                    self._set_msg(text, ok)
+                    if ok:
+                        self.on_change()
+                        if what == "question":
+                            self.close()
+                            return
+                    self._update_details()
+        except queue.Empty:
+            pass
+        if self.alive():
+            self.top.after(100, self._poll)
 
 
 class KeyDialog:
