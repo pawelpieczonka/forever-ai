@@ -359,3 +359,199 @@ def test_the_window_shows_the_app_version_next_to_its_title():
         assert w.version.cget("font") != header[0].cget("font")
     finally:
         w.root.destroy()
+
+
+def test_ai_settings_refresh_and_revision_sync(env, tk_root, monkeypatch):  # noqa: F811
+    from foreverai import window
+    svc, _, _ = env
+    svc.prewarm_later = lambda: None
+    monkeypatch.setattr(claude_code, "_detect_cache", None)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTEST0000000000000000000xyz")
+    state = {
+        "rows": [{"id": "gemini-4-argon", "name": "Gemini 4 Argon", "image": True, "tools": True}],
+        "fail": False,
+    }
+
+    class DynamicGemini:
+        def __init__(self, key):
+            pass
+
+        def models(self):
+            if state["fail"]:
+                raise RuntimeError("boom")
+            return list(state["rows"])
+
+    svc.gemini_factory = DynamicGemini
+    svc.store.update(provider="gemini", gemini_model="gemini-4-argon")
+
+    panel = window.AISettings(tk_root, lambda provider=None: None)
+    panel.frame.pack()
+    panel.attach(types.SimpleNamespace(store=svc.store, service=svc))
+    assert _pump(tk_root, lambda: "Gemini 4 Argon" in panel.model.cget("values"))
+
+    # refresh discovers new model and updates dropdown & message
+    state["rows"].append({"id": "gemini-4-neon", "name": "Gemini 4 Neon", "image": True, "tools": True})
+    panel.refresh_btn.invoke()
+    assert _pump(tk_root, lambda: not panel._refreshing and "1 new: Gemini 4 Neon" in panel.msg.cget("text"))
+    assert _pump(tk_root, lambda: "Gemini 4 Neon" in panel.model.cget("values"))
+
+    # background catalog update bumps revision and sync() reloads dropdown automatically
+    state["rows"].append({"id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "image": True, "tools": True})
+    svc.refresh_models("gemini")
+    panel.sync()
+    assert _pump(tk_root, lambda: "Gemini 4 Carbon" in panel.model.cget("values"))
+
+    # failed refresh shows warning while keeping cached list
+    state["fail"] = True
+    panel.refresh_btn.invoke()
+    assert _pump(tk_root, lambda: not panel._refreshing and "boom" in panel.msg.cget("text"))
+    assert panel.msg.cget("fg") == window.WARN
+    assert "Gemini 4 Carbon" in panel.model.cget("values")
+
+
+def test_model_browser_dialog_filters_sort_favorites_and_selection(free_env, tk_root, monkeypatch):  # noqa: F811
+    from foreverai import window
+    svc, _, _ = free_env
+    svc.prewarm_later = lambda: None
+    monkeypatch.setattr(claude_code, "_detect_cache", None)
+    rows = [
+        {"id": "openai/gpt-6-luna", "name": "OpenAI: GPT-6 Luna", "in": 0.1, "out": 0.5, "ctx": 128000,
+         "tools": True, "image": True, "text": True, "free": False, "created": 100, "description": "Fast paid"},
+        {"id": "google/gemini-4-carbon", "name": "Google: Gemini 4 Carbon", "in": 2.0, "out": 8.0, "ctx": 1048576,
+         "tools": True, "image": True, "text": True, "free": False, "created": 300, "description": "Reasoning model"},
+        {"id": "google/gemma-4-31b-it:free", "name": "Google: Gemma 4 31B", "in": 0.0, "out": 0.0, "ctx": 131072,
+         "tools": True, "image": False, "text": True, "free": True, "created": 200, "description": "Free chat model"},
+    ]
+
+    class BrowserClient(FreeClient):
+        def models(self):
+            return list(rows)
+
+    svc.client_factory = BrowserClient
+    # baseline + detect a new model
+    svc.refresh_models("openrouter")
+    rows.append({"id": "acme/vision-new", "name": "Acme: Vision New", "in": 0.05, "out": 0.2, "ctx": 262144,
+                 "tools": False, "image": True, "text": True, "free": False, "created": 400, "description": "Vision only"})
+    svc.refresh_models("openrouter")
+
+    panel = window.AISettings(tk_root, lambda provider=None: None)
+    panel.frame.pack()
+    panel.attach(types.SimpleNamespace(store=svc.store, service=svc))
+    assert _pump(tk_root, lambda: bool(panel.choices))
+
+    panel.browse_btn.invoke()
+    dlg = panel._browser
+    assert dlg and dlg.alive()
+    assert _pump(tk_root, lambda: len(dlg.tree.get_children()) == 4)
+
+    # New filter
+    dlg.only_new.set(True)
+    dlg._render()
+    assert list(dlg.tree.get_children()) == ["acme/vision-new"]
+    dlg.only_new.set(False)
+
+    # Free filter (OpenRouter only)
+    dlg.only_free.set(True)
+    dlg._render()
+    assert list(dlg.tree.get_children()) == ["google/gemma-4-31b-it:free"]
+    dlg.only_free.set(False)
+
+    # Vision & Tools filters
+    dlg.only_image.set(True)
+    dlg.only_tools.set(True)
+    dlg._render()
+    assert set(dlg.tree.get_children()) == {"openai/gpt-6-luna", "google/gemini-4-carbon"}
+    dlg.only_image.set(False)
+    dlg.only_tools.set(False)
+
+    # Live search
+    dlg.search_var.set("carbon reasoning")
+    assert list(dlg.tree.get_children()) == ["google/gemini-4-carbon"]
+    dlg.search_var.set("")
+
+    # Sort modes
+    dlg.sort_var.set("Newest")
+    dlg._render()
+    assert list(dlg.tree.get_children())[0] == "acme/vision-new"
+    dlg.sort_var.set("Price (low–high)")
+    dlg._render()
+    assert list(dlg.tree.get_children())[:2] == ["google/gemma-4-31b-it:free", "acme/vision-new"]
+    dlg.sort_var.set("Context")
+    dlg._render()
+    assert list(dlg.tree.get_children())[0] == "google/gemini-4-carbon"
+
+    # Favorite toggling updates settings.json and AISettings dropdown
+    dlg.tree.selection_set("google/gemini-4-carbon")
+    dlg._update_details()
+    dlg.fav_btn.invoke()
+    assert _pump(tk_root, lambda: "google/gemini-4-carbon" in config.SettingsStore(svc.store.path).settings.favorites)
+    assert _pump(tk_root, lambda: "google/gemini-4-carbon" in panel.model.cget("values"))
+    dlg.only_fav.set(True)
+    dlg._render()
+    assert "google/gemini-4-carbon" in dlg.tree.get_children()
+    dlg.only_fav.set(False)
+    dlg._render()
+
+    # Use for route updates keeps dialog open
+    dlg.tree.selection_set("google/gemma-4-31b-it:free")
+    dlg.route_btn.invoke()
+    assert _pump(tk_root, lambda: svc.store.settings.route_model.get("openrouter") == "google/gemma-4-31b-it:free")
+    assert dlg.alive()
+
+    # Dialog refresh button updates catalog
+    rows.append({"id": "acme/later-model", "name": "Acme: Later", "in": 0.2, "out": 0.4, "ctx": 64000,
+                 "tools": True, "image": True, "text": True, "free": False, "created": 500, "description": "Later"})
+    dlg.refresh_btn.invoke()
+    assert _pump(tk_root, lambda: "acme/later-model" in dlg.tree.get_children())
+
+    # Use for questions applies model and closes dialog
+    dlg.tree.selection_set("google/gemini-4-carbon")
+    dlg.use_btn.invoke()
+    assert _pump(tk_root, lambda: not dlg.alive())
+    assert svc.store.settings.model == "google/gemini-4-carbon"
+
+
+def test_model_browser_dialog_gemini_and_claude_code(env, tk_root, monkeypatch):  # noqa: F811
+    from foreverai import window
+    svc, _, _ = env
+    svc.prewarm_later = lambda: None
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTEST0000000000000000000xyz")
+
+    class StubGemini:
+        def __init__(self, key):
+            pass
+
+        def models(self):
+            return [
+                {"id": "gemini-4-argon", "name": "Gemini 4 Argon", "ctx": 1048576, "image": True, "tools": True, "description": "Argon"},
+                {"id": "gemini-4-neon", "name": "Gemini 4 Neon", "ctx": 1048576, "image": True, "tools": True, "description": "Neon"},
+            ]
+
+    svc.gemini_factory = StubGemini
+    svc.store.update(provider="gemini", gemini_model="gemini-4-argon")
+
+    panel = window.AISettings(tk_root, lambda provider=None: None)
+    panel.frame.pack()
+    panel.attach(types.SimpleNamespace(store=svc.store, service=svc))
+    panel.browse_btn.invoke()
+    dlg = panel._browser
+    assert _pump(tk_root, lambda: len(dlg.tree.get_children()) == 4)
+    assert "Price (low–high)" not in dlg.sort_combo.cget("values")
+    assert dlg.tree.set("gemini-4-neon", "price") == "API"
+
+    # switching provider closes old browser when Browse is clicked again
+    info = {"path": "/opt/claude", "version": "2.1.321", "loggedIn": True, "subscription": "max"}
+    monkeypatch.setattr(claude_code, "detect", lambda force=False: info)
+    monkeypatch.setattr(claude_code, "_detect_cache", (info, time.time()))
+    monkeypatch.setattr(claude_code, "list_models", lambda exe: [
+        {"id": "claude-haiku-5-5", "name": "Haiku 5.5", "alias": "haiku", "description": "Fast", "efforts": claude_code.EFFORTS, "image": True, "tools": True, "free": False},
+        {"id": "claude-fable-5-2", "name": "Fable 5.2", "alias": "fable", "description": "Top", "efforts": claude_code.EFFORTS, "image": True, "tools": True, "free": False},
+    ])
+    svc.store.update(provider="claude_code")
+    panel.browse_btn.invoke()
+    assert not dlg.alive()
+    dlg2 = panel._browser
+    assert dlg2 and dlg2.alive() and dlg2.provider == "claude_code"
+    assert _pump(tk_root, lambda: "claude-fable-5-2" in dlg2.tree.get_children())
+    assert dlg2.tree.set("claude-fable-5-2", "price") == "Subscription"
+    dlg2.close()

@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,13 +22,118 @@ from .osutil import NO_WINDOW, WINDOWS, child_env
 
 log = logging.getLogger("foreverai")
 
-CLAUDE_MODELS = [
-    {"id": "claude-haiku-5-5", "name": "Haiku 5.5"},
-    {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5"},
-    {"id": "claude-opus-5-5", "name": "Opus 5.5"},
-    {"id": "claude-fable-5-1", "name": "Fable 5.1"},
-]
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+CLAUDE_MODELS = [
+    {"id": "claude-haiku-5-5", "name": "Haiku 5.5", "alias": "haiku",
+     "description": "Haiku 5.5 · Fastest for quick answers", "efforts": list(EFFORTS)},
+    {"id": "claude-sonnet-5-5", "name": "Sonnet 5.5", "alias": "sonnet",
+     "description": "Sonnet 5.5 · Efficient for routine tasks", "efforts": list(EFFORTS)},
+    {"id": "claude-opus-5-5", "name": "Opus 5.5", "alias": "opus",
+     "description": "Opus 5.5 · Best for everyday, complex tasks", "efforts": list(EFFORTS)},
+    {"id": "claude-fable-5-2", "name": "Fable 5.2", "alias": "fable",
+     "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks", "efforts": list(EFFORTS)},
+]
+_CLAUDE_ID_RE = re.compile(r"^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-(.+))?$")
+_FAMILY_RANK = {"haiku": 0, "sonnet": 1, "opus": 2, "fable": 3}
+
+
+def format_model_name(model_id: str, display_name: str = "", description: str = "") -> str:
+    """Human-readable label for a Claude Code model from its initialize metadata or model ID."""
+    disp = (display_name or "").strip()
+    desc = (description or "").strip()
+    if disp and disp != "Default (recommended)" and " · " in desc:
+        head = desc.split(" · ", 1)[0].strip()
+        if head.lower().startswith(disp.lower()):
+            return head
+    m = _CLAUDE_ID_RE.match(model_id or "")
+    if m:
+        family, major, minor, rest = m.groups()
+        label = f"{family.title()} {major}.{minor}" if minor else f"{family.title()} {major}"
+        return f"{label} ({rest})" if rest else label
+    return disp or model_id
+
+
+def _claude_sort_key(model: dict) -> tuple:
+    alias = str(model.get("alias") or "").lower()
+    mid = str(model.get("id") or "").lower()
+    family = alias
+    if family not in _FAMILY_RANK:
+        m = _CLAUDE_ID_RE.match(mid)
+        if m:
+            family = m.group(1)
+    return (_FAMILY_RANK.get(family, 4), family, mid)
+
+
+def list_models(exe: str, timeout: float = 15.0) -> list[dict]:
+    """Query the installed Claude Code CLI for the models available to the current account via the stream-json
+    ``initialize`` control request. Returns [] on any error or timeout."""
+    cmd = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+           "--tools", "", "--setting-sources", "project", "--no-session-persistence", "--disable-slash-commands"]
+    req = (json.dumps({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}})
+           + "\n").encode("utf-8")
+    try:
+        with tempfile.TemporaryDirectory() as workdir:
+            proc = subprocess.Popen(cmd, cwd=workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, env=_env(exe, PYTHONIOENCODING="utf-8"),
+                                    creationflags=NO_WINDOW)
+            try:
+                out, _ = proc.communicate(input=req, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=2)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                log.warning("claude model discovery timed out after %.0fs", timeout)
+                return []
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("claude model discovery failed: %s", e)
+        return []
+    raw_models = None
+    for line in (out or b"").decode("utf-8", errors="replace").splitlines():
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict) or ev.get("type") != "control_response":
+            continue
+        resp = ev.get("response")
+        inner = resp.get("response") if isinstance(resp, dict) else None
+        if isinstance(inner, dict) and isinstance(inner.get("models"), list):
+            raw_models = inner["models"]
+            break
+    if not raw_models:
+        return []
+    named_resolved = {
+        str(m.get("resolvedModel") or "")
+        for m in raw_models
+        if isinstance(m, dict) and str(m.get("value") or "") not in ("", "default") and m.get("resolvedModel")
+    }
+    models, seen = [], set()
+    for m in raw_models:
+        if not isinstance(m, dict):
+            continue
+        value = str(m.get("value") or "").strip()
+        resolved = str(m.get("resolvedModel") or "").strip()
+        mid = resolved or value
+        if not mid or (value == "default" and resolved in named_resolved) or mid in seen:
+            continue
+        seen.add(mid)
+        desc = str(m.get("description") or "").strip()
+        disp = str(m.get("displayName") or "").strip()
+        efforts = m.get("supportedEffortLevels")
+        models.append({
+            "id": mid,
+            "name": format_model_name(mid, disp, desc),
+            "alias": value,
+            "description": desc,
+            "efforts": list(efforts) if isinstance(efforts, list) and efforts else list(EFFORTS),
+            "image": True,
+            "tools": True,
+            "free": False,
+        })
+    models.sort(key=_claude_sort_key)
+    return models
 DEFAULT_MODEL = "claude-haiku-5-5"  # fast; "high" thinking keeps answers careful
 # Measured on 26 questions from real play (2026-11-10): Haiku high 122 of 123 checks, median 8.9 s; Haiku
 # medium 120 of 123, 7.0 s, and two Polish questions answered in English. Sonnet: high 119 (6.5 s), medium 121 (6.2 s).

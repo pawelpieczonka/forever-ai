@@ -134,8 +134,15 @@ class Companion:
                 self.store.update(provider=provider)
             activity.info("AI provider: %s", PROVIDER_NAMES[provider])
         self.claude_checked = True
+        refresh = getattr(self.service, "refresh_models_if_due", None)
+        if provider is not None and refresh is not None:
+            threading.Thread(target=_refresh_models_safe, args=(refresh, provider), daemon=True,
+                             name="model-refresh").start()
         self.service._prewarm_safe()  # the first question then skips Claude Code's start-up
         return provider
+
+    def _refresh_models_safe(self, provider: str | None = None) -> None:
+        _refresh_models_safe(self.service.refresh_models_if_due, provider)
 
     def _sync(self, force: bool) -> None:
         if self.syncing:
@@ -165,6 +172,7 @@ class Companion:
         # on start: update if the last update is older than a day; then check every hour while the app runs
         while not self._stop.is_set():
             self._sync(False)
+            self._refresh_models_safe()
             self._stop.wait(3600)
 
     def stop(self) -> None:
@@ -173,6 +181,13 @@ class Companion:
         self.watcher.stop()
         self.service.close()
         activity.info("Stopped")
+
+
+def _refresh_models_safe(refresh, provider: str | None = None) -> None:
+    try:
+        refresh(provider)
+    except Exception as e:
+        log.warning("model refresh failed: %s", e)
 
 
 def _single_instance() -> socket.socket | None:

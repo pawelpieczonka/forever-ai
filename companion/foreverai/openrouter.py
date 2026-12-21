@@ -141,17 +141,24 @@ class OpenRouter:
                 pin, pout = float(p.get("prompt", 0)) * 1e6, float(p.get("completion", 0)) * 1e6
             except (TypeError, ValueError):
                 continue
+            if pin < 0 or pout < 0:
+                price_in, price_out, is_model_free = None, None, False
+            else:
+                price_in, price_out, is_model_free = round(pin, 4), round(pout, 4), pin == 0 and pout == 0
             arch = m.get("architecture") or {}
             out.append({
                 "id": m["id"],
                 "name": m.get("name", m["id"]),
-                "in": round(pin, 4),
-                "out": round(pout, 4),
+                "in": price_in,
+                "out": price_out,
                 "ctx": m.get("context_length"),
                 "tools": "tools" in (m.get("supported_parameters") or []),
                 "image": "image" in (arch.get("input_modalities") or []),
                 "text": "text" in (arch.get("output_modalities") or ["text"]),  # not music, images or embeddings
-                "free": pin == 0 and pout == 0,
+                "free": is_model_free,
+                "created": float(m.get("created") or 0),
+                "description": str(m.get("description") or "").strip(),
+                "batch": m["id"].endswith(":batch"),
             })
         return out
 

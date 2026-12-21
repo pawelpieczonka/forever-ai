@@ -154,3 +154,24 @@ def test_a_closed_knowledge_base_lets_go_of_its_file(tmp_path):
     kb.close()
     path.unlink()  # on Windows an open database cannot be removed
     assert not path.exists()
+
+
+def test_sync_blizzard_skips_archived_forum_thread_without_error(tmp_path, monkeypatch):
+    from foreverai.kb import blizzard
+
+    monkeypatch.setattr(blizzard, "NEWS_LISTINGS", [])
+    monkeypatch.setattr(blizzard, "FORUM_THREADS", [
+        "https://us.forums.blizzard.com/en/wow/t/gone-404",
+        "https://us.forums.blizzard.com/en/wow/t/broken-500",
+    ])
+
+    def handler(request: httpx.Request):
+        if "gone-404" in str(request.url):
+            return httpx.Response(404)
+        return httpx.Response(500)
+
+    kb = KB(tmp_path / "kb.sqlite")
+    report = blizzard.sync_blizzard(kb, transport=httpx.MockTransport(handler), min_interval=0)
+    assert len(report["errors"]) == 1
+    assert "broken-500: HTTP 500" in report["errors"][0]
+    assert "gone-404" not in str(report["errors"])
